@@ -170,7 +170,7 @@ unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
                 let (client, connection) = config.connect(tokio_postgres::NoTls).await.map_err(pg_err)?;
                 let cancel_token = Some(client.cancel_token());
                 let cancel_connector = conn::CancelConnector::NoTls;
-                let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()), cancel_token, cancel_connector });
+                let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()), cancel_token, cancel_connector, pool_id: std::sync::Mutex::new(None) });
                 let h = state.clone();
                 tokio::spawn(async move {
                     let mut conn = connection;
@@ -199,7 +199,7 @@ unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
                 let cancel_connector = conn::CancelConnector::Rustls(tls.clone());
                 let (client, connection) = config.connect(tls).await.map_err(pg_err)?;
                 let cancel_token = Some(client.cancel_token());
-                let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()), cancel_token, cancel_connector });
+                let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()), cancel_token, cancel_connector, pool_id: std::sync::Mutex::new(None) });
                 let h = state.clone();
                 tokio::spawn(async move {
                     let mut conn = connection;
@@ -245,61 +245,31 @@ fn quote_literal(s: &str) -> String {
 
 #[gmod::lua_function]
 unsafe extern "C-unwind" fn l_create_pool(lua: gmod::lua::State) -> i32 {
-    let connstr = match util::check_string(lua, 1) {
-        Ok(v) => v,
-        Err(e) => return push_error(lua, e),
-    };
+    let connstr = match util::check_string(lua, 1) { Ok(v) => v, Err(e) => return push_error(lua, e) };
     let opts = util::opt_table_options(lua, 2);
-
-    let mut config: tokio_postgres::Config = match connstr.parse() {
-        Ok(c) => c,
-        Err(e) => return push_error(lua, pg_err(e)),
-    };
-    if let Some(v) = opts.get("host").and_then(|v| v.as_str()) { config.host(v); }
-    if let Some(v) = opts.get("port").and_then(|v| v.as_f64()) { config.port(v as u16); }
-    if let Some(v) = opts.get("user").and_then(|v| v.as_str()) { config.user(v); }
-    if let Some(v) = opts.get("password").and_then(|v| v.as_str()) { config.password(v); }
-    if let Some(v) = opts.get("dbname").and_then(|v| v.as_str()) { config.dbname(v); }
-    if let Some(v) = opts.get("application_name").and_then(|v| v.as_str()) { config.application_name(v); }
-    if let Some(v) = opts.get("connect_timeout").and_then(|v| v.as_f64()) {
-        config.connect_timeout(std::time::Duration::from_secs_f64(v.max(0.0)));
-    }
-
     let max_size = opts.get("max_size").and_then(|v| v.as_f64()).unwrap_or(10.0).max(1.0) as usize;
-    let tls_mode = opts.get("tls").and_then(|v| v.as_str())
-        .or_else(|| opts.get("ssl").and_then(|v| v.as_str()))
-        .unwrap_or("disable")
-        .to_ascii_lowercase();
-
-    let mgr_config = deadpool_postgres::ManagerConfig {
-        recycling_method: deadpool_postgres::RecyclingMethod::Fast,
+    let tls_mode = opts.get("tls").and_then(|v| v.as_str()).or_else(|| opts.get("ssl").and_then(|v| v.as_str())).unwrap_or("disable").to_ascii_lowercase();
+    let cfg = pool::PoolConfig {
+        connstr,
+        host: opts.get("host").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        port: opts.get("port").and_then(|v| v.as_f64()).map(|v| v as u16),
+        user: opts.get("user").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        password: opts.get("password").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        dbname: opts.get("dbname").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        application_name: opts.get("application_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        connect_timeout: opts.get("connect_timeout").and_then(|v| v.as_f64()),
+        tls_mode,
+        root_cert: opts.get("root_cert").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        client_cert: opts.get("client_cert").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        client_key: opts.get("client_key").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        max_size,
     };
-
-    let pool = match tls_mode.as_str() {
-        "disable" | "off" | "false" | "0" => {
-            let mgr = deadpool_postgres::Manager::from_config(config, tokio_postgres::NoTls, mgr_config);
-            deadpool_postgres::Pool::builder(mgr).max_size(max_size).build()
-        }
-        "require" | "on" | "true" | "1" | "prefer" => {
-            let root_cert = opts.get("root_cert").and_then(|v| v.as_str()).map(|s| s.to_string());
-            let client_cert = opts.get("client_cert").and_then(|v| v.as_str()).map(|s| s.to_string());
-            let client_key = opts.get("client_key").and_then(|v| v.as_str()).map(|s| s.to_string());
-            let tls_cfg = match make_rustls_config(root_cert.as_deref(), client_cert.as_deref(), client_key.as_deref()) { Ok(v) => v, Err(e) => return push_error(lua, e) };
-            let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg);
-            let mgr = deadpool_postgres::Manager::from_config(config, tls, mgr_config);
-            deadpool_postgres::Pool::builder(mgr).max_size(max_size).build()
-        }
-        other => {
-            return push_error(lua, value::err_map("invalid_argument", Some("invalid"), format!("unsupported tls mode: {other} (use disable/require)")));
-        }
+    let inner = pool::PoolInner {
+        cfg,
+        idle: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        permits: std::sync::Arc::new(tokio::sync::Semaphore::new(max_size)),
     };
-
-    let pool = match pool {
-        Ok(p) => p,
-        Err(e) => return push_error(lua, value::err_map("pool", Some("pool"), e.to_string())),
-    };
-
-    let id = pool::insert(pool);
+    let id = pool::insert(inner);
     pool::push_pool_userdata(lua, id);
     1
 }

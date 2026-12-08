@@ -10,14 +10,12 @@ use crate::value::Value;
 
 pub enum ClientKind {
     Direct(Client),
-    Pooled(deadpool_postgres::Client),
 }
 
 impl ClientKind {
     pub fn client(&self) -> &Client {
         match self {
             ClientKind::Direct(c) => c,
-            ClientKind::Pooled(c) => c.as_ref(),
         }
     }
 }
@@ -33,6 +31,7 @@ pub struct ConnState {
     pub notifications: Mutex<Vec<Value>>,
     pub cancel_token: Option<tokio_postgres::CancelToken>,
     pub cancel_connector: CancelConnector,
+    pub pool_id: Mutex<Option<u64>>,
 }
 
 pub type ConnHandle = Arc<ConnState>;
@@ -64,7 +63,7 @@ pub fn insert_state(state: ConnState) -> u64 {
 
 pub fn insert(client: Client) -> u64 {
     let cancel_token = Some(client.cancel_token());
-    insert_state(ConnState { client: ClientKind::Direct(client), notifications: Mutex::new(Vec::new()), cancel_token, cancel_connector: CancelConnector::NoTls })
+    insert_state(ConnState { client: ClientKind::Direct(client), notifications: Mutex::new(Vec::new()), cancel_token, cancel_connector: CancelConnector::NoTls, pool_id: Mutex::new(None) })
 }
 
 pub fn get(id: u64) -> Option<ConnHandle> {
@@ -72,7 +71,18 @@ pub fn get(id: u64) -> Option<ConnHandle> {
 }
 
 pub fn remove(id: u64) {
-    reg().map.lock().unwrap().remove(&id);
+    let removed = reg().map.lock().unwrap().remove(&id);
+    if let Some(state) = removed {
+        let pool_id = state.pool_id.lock().unwrap().take();
+        if let Some(pool_id) = pool_id {
+            // Return to pool only if still healthy.
+            if !state.client.client().is_closed() {
+                crate::pool::release_idle(pool_id, state);
+                return;
+            }
+            crate::pool::release_permit_only(pool_id);
+        }
+    }
 }
 
 pub fn with_client<T, F>(id: u64, f: F) -> GResult<T>
