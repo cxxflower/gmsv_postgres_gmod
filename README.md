@@ -146,38 +146,30 @@ postgres.async(function()
 end)
 ```
 
-Transactions no longer need nested callbacks. On every error, roll back before returning:
+Transactions no longer need nested callbacks. `postgres.transaction` (inside `postgres.async`) runs `BEGIN` / `COMMIT`, and runs `ROLLBACK` when `fn` throws, returns `nil, err`, or `COMMIT` fails. Inside `fn`, check `nil, err` from `postgres.await`, then throw or return `nil, err`; an async `(nil, err)` that is not checked cannot automatically trigger rollback.
 
 ```lua
 postgres.async(function()
     local db, err = postgres.await(function(cb) return postgres.connect(connstr, cb) end)
     assert(not err, err and err.message or err)
 
-    local _, tx_err
-    _, tx_err = postgres.await(function(cb) return db:begin(cb) end)
-    if not tx_err then
-        _, tx_err = postgres.await(function(cb)
+    local _, tx_err, rollback_err = postgres.transaction(db, function(db)
+        local _result, exec_err = postgres.await(function(cb)
             return db:exec("UPDATE bank SET balance = balance - 100 WHERE id = $1", { 1 }, cb)
         end)
-    end
-    if not tx_err then
-        _, tx_err = postgres.await(function(cb)
+        if exec_err then return nil, exec_err end
+
+        local _result2, exec_err2 = postgres.await(function(cb)
             return db:exec("UPDATE bank SET balance = balance + 100 WHERE id = $1", { 2 }, cb)
         end)
-    end
+        if exec_err2 then return nil, exec_err2 end
 
-    if tx_err then
-        postgres.await(function(cb) return db:rollback(cb) end)
-        db:close()
-        error(tx_err.message or tx_err, 0)
-    end
+        return true
+    end)
 
-    local _, commit_err = postgres.await(function(cb) return db:commit(cb) end)
-    if commit_err then
-        postgres.await(function(cb) return db:rollback(cb) end)
-    end
     db:close()
-    assert(not commit_err, commit_err and commit_err.message or commit_err)
+    assert(not tx_err, tx_err and tx_err.message or tx_err)
+    assert(not rollback_err, rollback_err and rollback_err.message or rollback_err)
 end)
 ```
 
@@ -231,11 +223,11 @@ db:query("SELECT * FROM users WHERE steamid64 = '" .. ply:SteamID64() .. "'")
 |---|---|---|
 | Загрузка модуля | `gmod13_open/close`, глобальная таблица `postgres`, auto-drain Think hook | — |
 | Async | Tokio runtime, `Task` (`poll/cancel/is_done/progress/id`), callback на main thread | Детальный стриминг прогресса операций (API есть, события пока не публикуются) |
-| Подключение | `connect(connstr, opts?)`, override host/port/user/password/dbname/app_name/timeout, `tls=require/disable` (rustls), `root_cert`, `client_cert/client_key` | `tls=prefer` ведёт себя как `require` |
+| Подключение | `connect(connstr, opts?)`, override host/port/user/password/dbname/`application_name`/`connect_timeout`, `tls=require/disable` (rustls), `root_cert`, `client_cert/client_key` | `tls=prefer` ведёт себя как `require` |
 | Запросы | `query`, `query_one`, `exec`, `prepare`, `query_prepared`, `exec_prepared`, `simple_query`, `batch`; per-connection prepared cache keyed by SQL; `clear_prepared` | Курсоры/портальная постраничная выборка, именованные prepared-handle объекты, automatic schema invalidation |
 | Параметры | `$1..$n`, `postgres.NULL`, bool/int/float/string, Lua table -> JSON/JSONB, bytes/bytea, `postgres.typed(...)` | SQL arrays как отдельный wire-тип (можно передавать через JSON/SQL) |
 | Результаты | map-строки, `as_arrays`, `columns` metadata, JSON/UUID/date/time/timestamp/bytea | Стриминг больших результатов chunk-by-chunk |
-| Транзакции | `begin/commit/rollback/savepoint/release_savepoint/rollback_to` | `transaction()` helper с автоматическим rollback |
+| Транзакции | `begin/commit/rollback/savepoint/release_savepoint/rollback_to`; `postgres.transaction` helper с автоматическим rollback | Nested transactions через `SAVEPOINT` helper |
 | LISTEN/NOTIFY | `listen/unlisten/notify`, `poll_notifications()` (очередь, заполняется из connection loop) | Высокоуровневый callback/stream API поверх очереди |
 | Pool | `create_pool`, `pool:acquire/status/close` (собственный пул, reuse соединений) | Автопрогрев/healthcheck hooks |
 | Утилиты | `version`, `quote_ident/quote_literal`, `json_encode/json_decode`, `ping`, `close/is_closed/id`, `copy_in/copy_out` | server-side cancel token object |
@@ -440,7 +432,7 @@ print("task id:", t:id())
 
 ### `postgres.create_pool(connstr, opts?)`
 
-Создаёт пул соединений (`deadpool-postgres`).
+Создаёт пул соединений (собственный reusable pool).
 
 ```lua
 local pool = postgres.create_pool("host=127.0.0.1 user=gmod dbname=gmod password=secret", {
@@ -459,7 +451,7 @@ print(util.TableToJSON(pool:status()))
 ## Lua API: Pool
 
 - `pool:acquire()` -> `Task<Connection>`
-- `pool:status()` -> `{ max_size, size, available, waiting }`
+- `pool:status()` -> `{ max_size, idle, available, in_use }`
 - `pool:close()` / `pool:id()`
 
 ## Lua API: Connection
