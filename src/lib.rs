@@ -42,6 +42,8 @@ unsafe fn gmod13_open(lua: gmod::lua::State) -> i32 {
     register_function(lua, "connect", l_connect);
     register_function(lua, "quote_ident", l_quote_ident);
     register_function(lua, "quote_literal", l_quote_literal);
+    register_function(lua, "json_encode", l_json_encode);
+    register_function(lua, "json_decode", l_json_decode);
     register_function(lua, "_drain", l_drain);
     register_null(lua);
 
@@ -222,6 +224,27 @@ unsafe extern "C-unwind" fn l_quote_literal(lua: gmod::lua::State) -> i32 {
     let s = match util::check_string(lua, 1) { Ok(v) => v, Err(e) => return push_error(lua, e) };
     lua.push_string(&quote_literal(&s));
     1
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn l_json_encode(lua: gmod::lua::State) -> i32 {
+    let v = match util::lua_value_to_json(lua, 1, 0) {
+        Ok(v) => v,
+        Err(e) => return push_error(lua, e),
+    };
+    match serde_json::to_string(&v) {
+        Ok(s) => { lua.push_string(&s); 1 }
+        Err(e) => push_error(lua, value::err_map("json", Some("invalid"), e.to_string())),
+    }
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn l_json_decode(lua: gmod::lua::State) -> i32 {
+    let s = match util::check_string(lua, 1) { Ok(v) => v, Err(e) => return push_error(lua, e) };
+    match serde_json::from_str::<serde_json::Value>(&s) {
+        Ok(v) => { value::from_json(v).push(lua); 1 }
+        Err(e) => push_error(lua, value::err_map("json", Some("invalid"), e.to_string())),
+    }
 }
 
 #[gmod::lua_function]

@@ -54,6 +54,25 @@ impl Value {
     }
 }
 
+pub fn from_json(v: serde_json::Value) -> Value {
+    match v {
+        serde_json::Value::Null => Value::Nil,
+        serde_json::Value::Bool(b) => Value::Bool(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() { Value::Integer(i) }
+            else if let Some(f) = n.as_f64() { Value::Number(f) }
+            else { Value::Nil }
+        }
+        serde_json::Value::String(s) => Value::String(s),
+        serde_json::Value::Array(arr) => Value::Array(arr.into_iter().map(from_json).collect()),
+        serde_json::Value::Object(map) => {
+            let mut out = std::collections::BTreeMap::new();
+            for (k, v) in map { out.insert(k, from_json(v)); }
+            Value::Map(out)
+        }
+    }
+}
+
 pub fn err_map(code: &str, class: Option<&str>, message: impl Into<String>) -> Value {
     let mut m = BTreeMap::new();
     m.insert("code".into(), Value::String(code.into()));

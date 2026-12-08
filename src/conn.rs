@@ -159,7 +159,13 @@ unsafe fn register_conn_methods(lua: gmod::lua::State) {
     push_method(lua, c"batch", conn_batch);
     push_method(lua, c"listen", conn_listen);
     push_method(lua, c"unlisten", conn_unlisten);
+    push_method(lua, c"notify", conn_notify);
     push_method(lua, c"poll_notifications", conn_poll_notifications);
+    push_method(lua, c"savepoint", conn_savepoint);
+    push_method(lua, c"release_savepoint", conn_release_savepoint);
+    push_method(lua, c"rollback_to", conn_rollback_to);
+    push_method(lua, c"copy_out", conn_copy_out);
+    push_method(lua, c"copy_in", conn_copy_in);
 }
 
 unsafe fn push_task_async<F, Fut>(lua: gmod::lua::State, job: F) -> i32
@@ -541,10 +547,98 @@ unsafe extern "C-unwind" fn conn_unlisten(lua: gmod::lua::State) -> i32 {
 }
 
 #[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_notify(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let channel = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let payload = crate::util::opt_string(lua, 3).unwrap_or_default();
+    push_task_async(lua, move |_ctx| async move {
+        let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let sql = "SELECT pg_notify($1, $2)";
+        state.client.execute(sql, &[&channel as &(dyn tokio_postgres::types::ToSql + Sync), &payload as &(dyn tokio_postgres::types::ToSql + Sync)]).await.map_err(pg_err)?;
+        Ok(Value::Bool(true))
+    })
+}
+
+#[gmod::lua_function]
 unsafe extern "C-unwind" fn conn_poll_notifications(lua: gmod::lua::State) -> i32 {
     let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
     match take_notifications(id) {
         Ok(items) => { Value::Array(items).push(lua); 1 }
         Err(e) => { lua.push_nil(); e.push(lua); 2 }
     }
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_savepoint(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let name = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let sql = format!("SAVEPOINT {}", quote_ident_sql(&name));
+        state.client.batch_execute(&sql).await.map_err(pg_err)?;
+        Ok(Value::Bool(true))
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_release_savepoint(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let name = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let sql = format!("RELEASE SAVEPOINT {}", quote_ident_sql(&name));
+        state.client.batch_execute(&sql).await.map_err(pg_err)?;
+        Ok(Value::Bool(true))
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_rollback_to(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let name = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let sql = format!("ROLLBACK TO SAVEPOINT {}", quote_ident_sql(&name));
+        state.client.batch_execute(&sql).await.map_err(pg_err)?;
+        Ok(Value::Bool(true))
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_copy_out(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        use futures_util::StreamExt;
+        let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let stream = state.client.copy_out(sql.as_str()).await.map_err(pg_err)?;
+        let mut stream = std::pin::pin!(stream);
+        let mut out: Vec<u8> = Vec::new();
+        while let Some(chunk) = stream.as_mut().next().await {
+            let chunk = chunk.map_err(pg_err)?;
+            out.extend_from_slice(&chunk);
+        }
+        match String::from_utf8(out.clone()) {
+            Ok(s) => Ok(Value::String(s)),
+            Err(_) => Ok(Value::Blob(out)),
+        }
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_copy_in(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let data = match crate::util::check_string(lua, 3) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        use futures_util::SinkExt;
+        let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let sink = state.client.copy_in(sql.as_str()).await.map_err(pg_err)?;
+        let mut sink = std::pin::pin!(sink);
+        sink.send(bytes::Bytes::from(data.into_bytes())).await.map_err(pg_err)?;
+        let rows = sink.as_mut().finish().await.map_err(pg_err)?;
+        let mut m = BTreeMap::new();
+        m.insert("rows".into(), Value::Integer(rows as i64));
+        Ok(Value::Map(m))
+    })
 }

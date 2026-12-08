@@ -172,9 +172,9 @@ db:query("SELECT * FROM users WHERE steamid64 = '" .. ply:SteamID64() .. "'")
 | Запросы | `query`, `query_one`, `exec`, `prepare`, `query_prepared`, `exec_prepared`, `simple_query`, `batch` | Курсоры/портальная постраничная выборка, именованные prepared-handle объекты |
 | Параметры | `$1..$n`, `postgres.NULL`, bool/int/float/string, Lua table -> JSON/JSONB, bytes/bytea | Явные типизированные параметры (`::type` wrapper), SQL arrays как отдельный тип |
 | Результаты | map-строки, `as_arrays`, `columns` metadata, JSON/UUID/date/time/timestamp/bytea | Стриминг больших результатов chunk-by-chunk |
-| Транзакции | `begin/commit/rollback` | SAVEPOINT API, `transaction()` helper с автоматическим rollback |
-| LISTEN/NOTIFY | `listen/unlisten`, `poll_notifications()` (очередь, заполняется из connection loop) | Высокоуровневый callback/stream API поверх очереди |
-| Утилиты | `version`, `quote_ident`, `quote_literal`, `ping`, `close/is_closed/id` | COPY IN/OUT, server-side cancel token object, pool (`deadpool-postgres`) |
+| Транзакции | `begin/commit/rollback/savepoint/release_savepoint/rollback_to` | `transaction()` helper с автоматическим rollback |
+| LISTEN/NOTIFY | `listen/unlisten/notify`, `poll_notifications()` (очередь, заполняется из connection loop) | Высокоуровневый callback/stream API поверх очереди |
+| Утилиты | `version`, `quote_ident/quote_literal`, `json_encode/json_decode`, `ping`, `close/is_closed/id`, `copy_in/copy_out` | server-side cancel token object, pool (`deadpool-postgres`) |
 
 ## Lua API: глобальный модуль
 
@@ -750,6 +750,38 @@ concommand.Add("pg_ping", function(ply)
         if err then print("ping error:", err.message) return end
         print("ping ok:", ok)
     end)
+end)
+```
+
+### SAVEPOINT / NOTIFY / COPY
+
+```lua
+db:begin(function()
+    db:exec("INSERT INTO logs(msg) VALUES ($1)", {"start"}, function()
+        db:savepoint("sp1", function()
+            db:exec("INSERT INTO logs(msg) VALUES ($1)", {"maybe"}, function(_, err)
+                if err then
+                    db:rollback_to("sp1", function() db:commit() end)
+                else
+                    db:release_savepoint("sp1", function() db:commit() end)
+                end
+            end)
+        end)
+    end)
+end)
+
+db:listen("events", function()
+    timer.Create("pg_notify_poll", 1, 0, function()
+        for _, n in ipairs(db:poll_notifications() or {}) do
+            print("NOTIFY", n.channel, n.payload)
+        end
+    end)
+end)
+
+db:notify("events", util.TableToJSON({ kind = "ping" }))
+
+db:copy_out("COPY (SELECT id,name FROM players) TO STDOUT WITH CSV HEADER", function(csv, err)
+    if not err then file.Write("players.csv", csv) end
 end)
 ```
 

@@ -285,7 +285,7 @@ unsafe fn read_param_value(lua: gmod::lua::State, index: i32) -> Result<crate::p
     })
 }
 
-unsafe fn lua_table_to_json(lua: gmod::lua::State, index: i32, depth: i32) -> Result<serde_json::Value, Value> {
+pub unsafe fn lua_table_to_json(lua: gmod::lua::State, index: i32, depth: i32) -> Result<serde_json::Value, Value> {
     if depth > 16 {
         return Err(lua_err("table nesting too deep"));
     }
@@ -319,7 +319,7 @@ unsafe fn lua_table_to_json(lua: gmod::lua::State, index: i32, depth: i32) -> Re
     }
 }
 
-unsafe fn lua_value_to_json(lua: gmod::lua::State, index: i32, depth: i32) -> Result<serde_json::Value, Value> {
+pub unsafe fn lua_value_to_json(lua: gmod::lua::State, index: i32, depth: i32) -> Result<serde_json::Value, Value> {
     Ok(match lua.lua_type(index) {
         0 => serde_json::Value::Null,
         1 => serde_json::Value::Bool(lua.get_boolean(index)),
