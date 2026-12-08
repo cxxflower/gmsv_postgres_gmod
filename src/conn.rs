@@ -324,6 +324,15 @@ fn params_as_refs(params: &[Param]) -> Vec<&(dyn tokio_postgres::types::ToSql + 
     params.iter().map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync)).collect()
 }
 
+fn is_invalid_sql_statement_name(error: &tokio_postgres::Error) -> bool {
+    error.as_db_error().map(|db| db.code().code() == "26000").unwrap_or(false)
+}
+
+fn remove_prepared(cache: &Mutex<BTreeMap<String, tokio_postgres::Statement>>, sql: &str) -> GResult<()> {
+    cache.lock().map_err(|_| internal_err("prepared lock poisoned"))?.remove(sql);
+    Ok(())
+}
+
 async fn prepared_statement(
     client: &Client,
     cache: &Mutex<BTreeMap<String, tokio_postgres::Statement>>,
@@ -514,7 +523,16 @@ unsafe extern "C-unwind" fn conn_query_prepared(lua: gmod::lua::State) -> i32 {
         let client = state.client.client();
         let stmt = prepared_statement(client, &state.prepared, &sql).await?;
         let refs = params_as_refs(&params);
-        let rows = client.query(&stmt, &refs).await.map_err(pg_err)?;
+        let rows = match client.query(&stmt, &refs).await {
+            Ok(rows) => rows,
+            Err(error) if is_invalid_sql_statement_name(&error) => {
+                remove_prepared(&state.prepared, &sql)?;
+                drop(stmt);
+                let stmt = prepared_statement(client, &state.prepared, &sql).await?;
+                client.query(&stmt, &refs).await.map_err(pg_err)?
+            }
+            Err(error) => return Err(pg_err(error)),
+        };
         Ok(rows_to_value(rows, false))
     })
 }
@@ -529,7 +547,16 @@ unsafe extern "C-unwind" fn conn_exec_prepared(lua: gmod::lua::State) -> i32 {
         let client = state.client.client();
         let stmt = prepared_statement(client, &state.prepared, &sql).await?;
         let refs = params_as_refs(&params);
-        let affected = client.execute(&stmt, &refs).await.map_err(pg_err)?;
+        let affected = match client.execute(&stmt, &refs).await {
+            Ok(affected) => affected,
+            Err(error) if is_invalid_sql_statement_name(&error) => {
+                remove_prepared(&state.prepared, &sql)?;
+                drop(stmt);
+                let stmt = prepared_statement(client, &state.prepared, &sql).await?;
+                client.execute(&stmt, &refs).await.map_err(pg_err)?
+            }
+            Err(error) => return Err(pg_err(error)),
+        };
         let mut m = BTreeMap::new();
         m.insert("affected_rows".into(), Value::Integer(affected as i64));
         Ok(Value::Map(m))
@@ -785,6 +812,21 @@ unsafe extern "C-unwind" fn conn_copy_in(lua: gmod::lua::State) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn invalid_sql_statement_name_is_detected_when_database_url_is_set() {
+        let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else { return };
+        let (client, connection) = tokio_postgres::connect(&database_url, tokio_postgres::NoTls)
+            .await
+            .expect("connect to TEST_DATABASE_URL");
+        tokio::spawn(async move { let _ = connection.await; });
+
+        let sql = "SELECT 1::int8";
+        let stmt = client.prepare(sql).await.expect("prepare");
+        client.batch_execute("DEALLOCATE ALL").await.expect("deallocate");
+        let error = client.query(&stmt, &[]).await.expect_err("invalid prepared statement");
+        assert!(is_invalid_sql_statement_name(&error));
+    }
 
     #[tokio::test]
     async fn prepared_statement_reuses_server_statement_when_database_url_is_set() {

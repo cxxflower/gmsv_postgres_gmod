@@ -637,7 +637,9 @@ db:exec_prepared("UPDATE players SET name = $1 WHERE id = $2", { "NewName", 10 }
 end)
 ```
 
-Prepared cache is discarded when the connection closes. It is not automatically invalidated after DDL/schema changes, `DISCARD ALL`, `DEALLOCATE`, or external schema changes; call `db:clear_prepared()`, use a new connection, or use a fresh SQL key when required. Named prepared handles are not implemented.
+Prepared cache is discarded when the connection closes. General DDL/schema changes, `DISCARD ALL`, `DEALLOCATE`, and external schema changes are not proactively invalidated; call `db:clear_prepared()`, use a new connection, or use a fresh SQL key when required.
+
+One safe recovery case is automatic: if `query_prepared` / `exec_prepared` fails with PostgreSQL `SQLSTATE 26000 invalid_sql_statement_name`, the cached `Statement` is removed, SQL is prepared again, and execution is retried **once**. PostgreSQL rejects execution before running the query when the prepared statement name does not exist. `prepare` itself returns cached metadata without checking the server unless `clear_prepared()` is called. Named prepared handles are not implemented.
 
 ### `conn:clear_prepared()`
 
