@@ -1,0 +1,388 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use tokio_postgres::{Client, Row};
+
+use crate::error::{lua_err, pg_err, GResult};
+use crate::params::Param;
+use crate::value::Value;
+
+pub type ConnHandle = Arc<Client>;
+
+struct ConnRegistry {
+    next_id: AtomicU64,
+    map: Mutex<BTreeMap<u64, ConnHandle>>,
+}
+
+static CONNS: OnceLock<ConnRegistry> = OnceLock::new();
+
+fn reg() -> &'static ConnRegistry {
+    CONNS.get_or_init(|| ConnRegistry {
+        next_id: AtomicU64::new(1),
+        map: Mutex::new(BTreeMap::new()),
+    })
+}
+
+pub fn insert(client: Client) -> u64 {
+    let r = reg();
+    let id = r.next_id.fetch_add(1, Ordering::Relaxed);
+    r.map.lock().unwrap().insert(id, Arc::new(client));
+    id
+}
+
+pub fn get(id: u64) -> Option<ConnHandle> {
+    reg().map.lock().unwrap().get(&id).cloned()
+}
+
+pub fn remove(id: u64) {
+    reg().map.lock().unwrap().remove(&id);
+}
+
+pub fn with_client<T, F>(id: u64, f: F) -> GResult<T>
+where
+    F: FnOnce(&Client) -> GResult<T>,
+{
+    let client = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+    f(&client)
+}
+
+#[repr(C)]
+struct ConnUserData {
+    id: u64,
+}
+
+unsafe fn ensure_conn_metatable(lua: gmod::lua::State) {
+    lua.get_field(gmod::lua::LUA_REGISTRYINDEX, gmod::lua_string!("gmsv_postgres.Connection"));
+    if lua.is_table(-1) {
+        lua.pop();
+        return;
+    }
+    lua.pop();
+    lua.create_table(0, 8);
+
+    lua.push_function(conn_gc);
+    lua.set_field(-2, gmod::lua_string!("__gc"));
+
+    lua.create_table(0, 32);
+    register_conn_methods(lua);
+    lua.set_field(-2, gmod::lua_string!("__index"));
+
+    lua.push_function(conn_tostring);
+    lua.set_field(-2, gmod::lua_string!("__tostring"));
+
+    lua.set_field(gmod::lua::LUA_REGISTRYINDEX, gmod::lua_string!("gmsv_postgres.Connection"));
+}
+
+pub unsafe fn push_conn_userdata(lua: gmod::lua::State, id: u64) {
+    ensure_conn_metatable(lua);
+    let _ptr = lua.new_userdata(ConnUserData { id }, None) as *mut ConnUserData;
+    lua.get_field(gmod::lua::LUA_REGISTRYINDEX, gmod::lua_string!("gmsv_postgres.Connection"));
+    lua.set_metatable(-2);
+}
+
+unsafe fn get_conn_id(lua: gmod::lua::State, index: i32) -> Result<u64, Value> {
+    let ptr = lua.to_userdata(index) as *mut ConnUserData;
+    if ptr.is_null() {
+        return Err(lua_err("expected Connection userdata"));
+    }
+    Ok((*ptr).id)
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_gc(lua: gmod::lua::State) -> i32 {
+    if let Ok(id) = get_conn_id(lua, 1) {
+        remove(id);
+    }
+    0
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_tostring(lua: gmod::lua::State) -> i32 {
+    match get_conn_id(lua, 1) {
+        Ok(id) => {
+            lua.push_string(&format!("Connection({id})"));
+            1
+        }
+        Err(_) => {
+            lua.push_string("Connection(invalid)");
+            1
+        }
+    }
+}
+
+unsafe fn push_method(lua: gmod::lua::State, name: &std::ffi::CStr, f: gmod::lua::LuaFunction) {
+    lua.push_function(f);
+    lua.set_field(-2, name.as_ptr());
+}
+
+unsafe fn register_conn_methods(lua: gmod::lua::State) {
+    push_method(lua, c"id", conn_id);
+    push_method(lua, c"close", conn_close);
+    push_method(lua, c"is_closed", conn_is_closed);
+    push_method(lua, c"query", conn_query);
+    push_method(lua, c"exec", conn_exec);
+    push_method(lua, c"query_one", conn_query_one);
+    push_method(lua, c"prepare", conn_prepare);
+    push_method(lua, c"query_prepared", conn_query_prepared);
+    push_method(lua, c"exec_prepared", conn_exec_prepared);
+    push_method(lua, c"begin", conn_begin);
+    push_method(lua, c"commit", conn_commit);
+    push_method(lua, c"rollback", conn_rollback);
+    push_method(lua, c"ping", conn_ping);
+}
+
+unsafe fn push_task_async<F, Fut>(lua: gmod::lua::State, job: F) -> i32
+where
+    F: FnOnce(crate::runtime::TaskContext) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = GResult<Value>> + Send + 'static,
+{
+    let cb = crate::util::opt_callback(lua, 2)
+        .or_else(|| crate::util::opt_callback(lua, 3))
+        .or_else(|| crate::util::opt_callback(lua, 4))
+        .or_else(|| crate::util::opt_callback(lua, 5));
+    let id = crate::runtime::submit(cb, job);
+    crate::task::push_task_userdata(lua, id);
+    1
+}
+
+fn row_to_value(row: &Row) -> Value {
+    let mut m = BTreeMap::new();
+    for (i, col) in row.columns().iter().enumerate() {
+        let name = col.name().to_string();
+        let val = pg_value_to_lua(row, i);
+        m.insert(name, val);
+    }
+    Value::Map(m)
+}
+
+fn pg_value_to_lua(row: &Row, idx: usize) -> Value {
+    use tokio_postgres::types::Type;
+    let col = &row.columns()[idx];
+    let ty = col.type_();
+
+
+    match *ty {
+        Type::BOOL => row.try_get::<_, bool>(idx).map(Value::Bool).unwrap_or(Value::Nil),
+        Type::INT2 => row.try_get::<_, i16>(idx).map(|v| Value::Integer(v as i64)).unwrap_or(Value::Nil),
+        Type::INT4 => row.try_get::<_, i32>(idx).map(|v| Value::Integer(v as i64)).unwrap_or(Value::Nil),
+        Type::INT8 => row.try_get::<_, i64>(idx).map(Value::Integer).unwrap_or(Value::Nil),
+        Type::FLOAT4 => row.try_get::<_, f32>(idx).map(|v| Value::Number(v as f64)).unwrap_or(Value::Nil),
+        Type::FLOAT8 => row.try_get::<_, f64>(idx).map(Value::Number).unwrap_or(Value::Nil),
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
+            row.try_get::<_, String>(idx).map(Value::String).unwrap_or(Value::Nil)
+        }
+        Type::JSON | Type::JSONB => row.try_get::<_, serde_json::Value>(idx).map(json_to_value).unwrap_or(Value::Nil),
+        Type::BYTEA => row.try_get::<_, Vec<u8>>(idx).map(Value::Blob).unwrap_or(Value::Nil),
+        Type::UUID => row.try_get::<_, uuid::Uuid>(idx).map(|v| Value::String(v.to_string())).unwrap_or(Value::Nil),
+        Type::TIMESTAMP => row.try_get::<_, chrono::NaiveDateTime>(idx).map(|v| Value::String(v.format("%Y-%m-%d %H:%M:%S%.6f").to_string())).unwrap_or(Value::Nil),
+        Type::TIMESTAMPTZ => row.try_get::<_, chrono::DateTime<chrono::Utc>>(idx).map(|v| Value::String(v.to_rfc3339())).unwrap_or(Value::Nil),
+        Type::DATE => row.try_get::<_, chrono::NaiveDate>(idx).map(|v| Value::String(v.to_string())).unwrap_or(Value::Nil),
+        Type::TIME => row.try_get::<_, chrono::NaiveTime>(idx).map(|v| Value::String(v.to_string())).unwrap_or(Value::Nil),
+        _ => {
+            if let Ok(s) = row.try_get::<_, String>(idx) {
+                Value::String(s)
+            } else if let Ok(b) = row.try_get::<_, Vec<u8>>(idx) {
+                Value::Blob(b)
+            } else {
+                Value::String(format!("<unsupported {}>", ty.name()))
+            }
+        }
+    }
+}
+
+fn json_to_value(v: serde_json::Value) -> Value {
+    match v {
+        serde_json::Value::Null => Value::Nil,
+        serde_json::Value::Bool(b) => Value::Bool(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Value::Integer(i)
+            } else if let Some(f) = n.as_f64() {
+                Value::Number(f)
+            } else {
+                Value::Nil
+            }
+        }
+        serde_json::Value::String(s) => Value::String(s),
+        serde_json::Value::Array(arr) => Value::Array(arr.into_iter().map(json_to_value).collect()),
+        serde_json::Value::Object(map) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                out.insert(k, json_to_value(v));
+            }
+            Value::Map(out)
+        }
+    }
+}
+
+fn rows_to_value(rows: Vec<Row>) -> Value {
+    Value::Array(rows.iter().map(row_to_value).collect())
+}
+
+fn params_as_refs(params: &[Param]) -> Vec<&(dyn tokio_postgres::types::ToSql + Sync)> {
+    params.iter().map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync)).collect()
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_id(lua: gmod::lua::State) -> i32 {
+    match get_conn_id(lua, 1) {
+        Ok(id) => { lua.push_number(id as f64); 1 }
+        Err(e) => { lua.push_nil(); e.push(lua); 2 }
+    }
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_close(lua: gmod::lua::State) -> i32 {
+    match get_conn_id(lua, 1) {
+        Ok(id) => { remove(id); lua.push_boolean(true); 1 }
+        Err(e) => { lua.push_nil(); e.push(lua); 2 }
+    }
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_is_closed(lua: gmod::lua::State) -> i32 {
+    match get_conn_id(lua, 1) {
+        Ok(id) => {
+            let closed = match get(id) {
+                Some(c) => c.is_closed(),
+                None => true,
+            };
+            lua.push_boolean(closed);
+            1
+        }
+        Err(e) => { lua.push_nil(); e.push(lua); 2 }
+    }
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_query(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let params = match crate::util::read_params(lua, 3) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let client = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let refs = params_as_refs(&params);
+        let rows = client.query(&sql, &refs).await.map_err(pg_err)?;
+        Ok(rows_to_value(rows))
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_exec(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let params = match crate::util::read_params(lua, 3) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let client = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let refs = params_as_refs(&params);
+        let affected = client.execute(&sql, &refs).await.map_err(pg_err)?;
+        let mut m = BTreeMap::new();
+        m.insert("affected_rows".into(), Value::Integer(affected as i64));
+        Ok(Value::Map(m))
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_query_one(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let params = match crate::util::read_params(lua, 3) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let client = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let refs = params_as_refs(&params);
+        let row = client.query_opt(&sql, &refs).await.map_err(pg_err)?;
+        Ok(match row {
+            Some(r) => row_to_value(&r),
+            None => Value::Nil,
+        })
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_ping(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let client = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        client.simple_query("SELECT 1").await.map_err(pg_err)?;
+        Ok(Value::Bool(true))
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_begin(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let client = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        client.batch_execute("BEGIN").await.map_err(pg_err)?;
+        Ok(Value::Bool(true))
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_commit(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let client = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        client.batch_execute("COMMIT").await.map_err(pg_err)?;
+        Ok(Value::Bool(true))
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_rollback(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let client = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        client.batch_execute("ROLLBACK").await.map_err(pg_err)?;
+        Ok(Value::Bool(true))
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_prepare(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let name = crate::util::opt_string(lua, 3);
+    push_task_async(lua, move |_ctx| async move {
+        let client = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let stmt = match name {
+            Some(_name) => client.prepare_typed(&sql, &[]).await.map_err(pg_err)?,
+            None => client.prepare(&sql).await.map_err(pg_err)?,
+        };
+        let mut m = BTreeMap::new();
+        m.insert("params".into(), Value::Array(stmt.params().iter().map(|t| Value::String(t.name().to_string())).collect()));
+        m.insert("columns".into(), Value::Array(stmt.columns().iter().map(|c| Value::String(c.name().to_string())).collect()));
+        Ok(Value::Map(m))
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_query_prepared(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let params = match crate::util::read_params(lua, 3) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let client = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let stmt = client.prepare(&sql).await.map_err(pg_err)?;
+        let refs = params_as_refs(&params);
+        let rows = client.query(&stmt, &refs).await.map_err(pg_err)?;
+        Ok(rows_to_value(rows))
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_exec_prepared(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let params = match crate::util::read_params(lua, 3) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let client = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let stmt = client.prepare(&sql).await.map_err(pg_err)?;
+        let refs = params_as_refs(&params);
+        let affected = client.execute(&stmt, &refs).await.map_err(pg_err)?;
+        let mut m = BTreeMap::new();
+        m.insert("affected_rows".into(), Value::Integer(affected as i64));
+        Ok(Value::Map(m))
+    })
+}

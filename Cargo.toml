@@ -1,0 +1,24 @@
+[package]
+name = "gmsv_postgres"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+gmod = { version = "17.0.3", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-uuid-1", "with-chrono-0_4"] }
+postgres-types = { version = "0.2", features = ["with-serde_json-1", "with-uuid-1", "with-chrono-0_4"] }
+serde_json = "1"
+bytes = "1"
+uuid = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true

@@ -1,0 +1,65 @@
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug)]
+pub enum Value {
+    Nil,
+    Bool(bool),
+    Number(f64),
+    Integer(i64),
+    String(String),
+    Blob(Vec<u8>),
+    Array(Vec<Value>),
+    Map(BTreeMap<String, Value>),
+    Conn(u64),
+}
+
+impl Value {
+    pub fn map() -> BTreeMap<String, Value> {
+        BTreeMap::new()
+    }
+
+    pub unsafe fn push(self, lua: gmod::lua::State) {
+        match self {
+            Value::Nil => lua.push_nil(),
+            Value::Bool(v) => lua.push_boolean(v),
+            Value::Number(v) => lua.push_number(v),
+            Value::Integer(v) => {
+                if v >= i32::MIN as i64 && v <= i32::MAX as i64 {
+                    lua.push_integer(v as isize);
+                } else {
+                    lua.push_number(v as f64);
+                }
+            }
+            Value::String(v) => lua.push_string(&v),
+            Value::Blob(v) => lua.push_binary_string(&v),
+            Value::Array(items) => {
+                lua.create_table(items.len() as i32, 0);
+                for (i, item) in items.into_iter().enumerate() {
+                    item.push(lua);
+                    lua.raw_seti(-2, (i + 1) as i32);
+                }
+            }
+            Value::Map(map) => {
+                lua.create_table(0, map.len() as i32);
+                for (k, v) in map {
+                    lua.push_string(&k);
+                    v.push(lua);
+                    lua.set_table(-3);
+                }
+            }
+            Value::Conn(id) => {
+                crate::conn::push_conn_userdata(lua, id);
+            }
+        }
+    }
+}
+
+pub fn err_map(code: &str, class: Option<&str>, message: impl Into<String>) -> Value {
+    let mut m = BTreeMap::new();
+    m.insert("code".into(), Value::String(code.into()));
+    if let Some(class) = class {
+        m.insert("class".into(), Value::String(class.into()));
+    }
+    m.insert("message".into(), Value::String(message.into()));
+    Value::Map(m)
+}
