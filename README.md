@@ -1,15 +1,15 @@
 # gmsv_postgres
 
-Серверный бинарный модуль Garry's Mod (`gmsv`) для работы с PostgreSQL из Lua.
+A server-side Garry's Mod binary module (`gmsv`) for working with PostgreSQL from Lua.
 
-- Язык/стек: Rust + [gmod-rs](https://github.com/WilliamVenner/gmod-rs) + [tokio-postgres](https://crates.io/crates/tokio-postgres).
-- Асинхронный I/O: запросы выполняются в фоне (Tokio runtime), Lua-поток сервера не блокируется.
-- Без внешнего `psql`/libpq в рантайме модуля: драйвер PostgreSQL реализован на Rust (`tokio-postgres`).
-- API в стиле неблокирующих задач: методы возвращают `Task`, результат можно получить через callback или `task:poll()`.
+- Stack: Rust + [gmod-rs](https://github.com/WilliamVenner/gmod-rs) + [tokio-postgres](https://crates.io/crates/tokio-postgres).
+- Async I/O: queries run in the background (Tokio runtime), the server Lua thread is not blocked.
+- No external `psql`/libpq at module runtime: the PostgreSQL driver is implemented in Rust (`tokio-postgres`).
+- Non-blocking task-style API: methods return a `Task`, result can be obtained via callback or `task:poll()`.
 
-> Похожая идея есть у [MySQLOO](https://github.com/FredyH/MySQLOO) (MySQL), но этот модуль для PostgreSQL и написан на Rust.
+> A similar idea exists in [MySQLOO](https://github.com/FredyH/MySQLOO) (MySQL), but this module is for PostgreSQL and written in Rust.
 
-## Содержание
+## Contents
 
 - [Установка](#установка)
 - [Сборка](#сборка)
@@ -22,23 +22,23 @@
 - [Типы и параметры](#типы-и-параметры)
 - [Ограничения и безопасность](#ограничения-и-безопасность)
 
-## Установка
+## Installation
 
 1. Соберите модуль под нужную платформу (см. [Сборка](#сборка)).
 2. Переименуйте файл по правилам именования бинарных модулей GMod.
 3. Положите файл в `garrysmod/lua/bin/`.
 4. Загрузите в Lua: `require("postgres")`.
 
-| Платформа | Цель сборки | Файл сборки | Имя в `garrysmod/lua/bin/` |
+| Platform | Build target | Build artifact | Имя в `garrysmod/lua/bin/` |
 |---|---|---|---|
 | Linux x64 (`x86-64` branch) | `x86_64-unknown-linux-gnu` | `libgmsv_postgres.so` | `gmsv_postgres_linux64.dll` |
 | Linux x86 (main) | `i686-unknown-linux-gnu` | `libgmsv_postgres.so` | `gmsv_postgres_linux.dll` |
 | Windows x64 (`x86-64` branch) | `x86_64-pc-windows-msvc` | `gmsv_postgres.dll` | `gmsv_postgres_win64.dll` |
 | Windows x86 (main) | `i686-pc-windows-msvc` | `gmsv_postgres.dll` | `gmsv_postgres_win32.dll` |
 
-> Важно: по соглашению GMod на Linux/macOS модуль тоже кладётся с расширением `.dll` (фактически это `.so`).
+> Important: по соглашению GMod на Linux/macOS модуль тоже кладётся с расширением `.dll` (фактически это `.so`).
 
-Проверка после установки:
+Check after installation:
 
 ```lua
 -- lua/autorun/server/postgres_check.lua
@@ -48,14 +48,14 @@ print("[postgres] version:", util.TableToJSON(postgres.version()))
 print("[postgres] NULL sentinel:", tostring(postgres.NULL))
 ```
 
-## Сборка
+## Build
 
-Требования:
+Requirements:
 
-- Rust nightly (gmod-rs использует nightly feature).
-- Целевой toolchain для выбранной платформы.
+- Rust nightly (gmod-rs uses a nightly feature).
+- Target toolchain for the selected platform.
 
-Команды:
+Commands:
 
 ```bash
 # Linux x64
@@ -71,17 +71,17 @@ cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 ```
 
-Особенности сборки:
+Build notes:
 
 - TLS реализован через `rustls` (без зависимости на системный OpenSSL для TLS-клиента).
 - На Linux системный `glibc` остаётся системной зависимостью среды запуска (это нормально для бинарного модуля GMod).
 - `rust-toolchain.toml` фиксирует nightly.
 
-## Модель работы
+## How it works
 
-### Асинхронность (неблокирующе)
+### Asynchronous (non-blocking)
 
-Все операции (`connect`, `query`, `exec`, `begin`, ...) выполняются в фоне и возвращают объект `Task` сразу.
+All operations (`connect`, `query`, `exec`, `begin`, ...) run in the background and return a `Task` object immediately.
 
 ```lua
 require("postgres")
@@ -103,7 +103,7 @@ hook.Add("Think", "pg_connect_poll", function()
 end)
 ```
 
-Также можно передать callback: модуль сам зарегистрирует `Think`-хук (`gmsv_postgres_drain`) и вызовет callback на главном потоке.
+You can also pass a callback: the module registers a `Think` hook (`gmsv_postgres_drain`) and calls the callback on the main thread.
 
 ```lua
 require("postgres")
@@ -139,7 +139,7 @@ end)
 }
 ```
 
-Пример:
+Example:
 
 ```lua
 db:exec("INSERT INTO users(id) VALUES ($1)", { 1 }, function(_, err)
@@ -162,7 +162,7 @@ db:query("SELECT * FROM users WHERE steamid64 = $1", { ply:SteamID64() })
 db:query("SELECT * FROM users WHERE steamid64 = '" .. ply:SteamID64() .. "'")
 ```
 
-## Покрытие API
+## API coverage
 
 | Область | Реализовано | Не реализовано / примечания |
 |---|---|---|
@@ -191,7 +191,7 @@ require("postgres")
 
 Возвращает версию модуля и имя драйвера.
 
-**Возврат:** `{ module = "0.1.0", driver = "tokio-postgres" }`
+**Returns:** `{ module = "0.1.0", driver = "tokio-postgres" }`
 
 ```lua
 local v = postgres.version()
@@ -215,14 +215,14 @@ db:exec("UPDATE notes SET body = $1 WHERE id = $2", { body == nil and postgres.N
 
 Подключается к PostgreSQL.
 
-**Параметры:**
+**Parameters:**
 - `connstr` (`string`) — строка подключения (`host=... port=... user=... password=... dbname=...`) или PostgreSQL URI.
 - `opts` (`table`, опционально):
   - `host`, `port`, `user`, `password`, `dbname`, `application_name`
   - `connect_timeout` (`number`, секунды)
   - `tls` / `ssl` (`string`): `"disable"` (по умолчанию) или `"require"`
 
-**Возврат:** `Task` (результат `ok` — `Connection`).
+**Returns:** `Task` (результат `ok` — `Connection`).
 
 ```lua
 postgres.connect("host=127.0.0.1 port=5432 user=gmod password=secret dbname=gmod", function(db, err)
@@ -254,9 +254,9 @@ local t = postgres.connect("host=127.0.0.1 user=gmod dbname=gmod")
 
 Экранирует SQL-идентификатор (имя таблицы/колонки). Возвращает строку в двойных кавычках.
 
-**Параметры:** `name` (`string`)
+**Parameters:** `name` (`string`)
 
-**Возврат:** `string`
+**Returns:** `string`
 
 ```lua
 local col = postgres.quote_ident("user name")
@@ -272,9 +272,9 @@ db:query("SELECT * FROM " .. tableName .. " WHERE id = $1", { 1 })
 
 Экранирует SQL-литерал (строку). Для обычных значений предпочтительнее параметры `$1`.
 
-**Параметры:** `value` (`string`)
+**Parameters:** `value` (`string`)
 
-**Возврат:** `string`
+**Returns:** `string`
 
 ```lua
 print(postgres.quote_literal("o'clock")) -- 'o''clock'
@@ -303,7 +303,7 @@ end)
 
 Проверяет состояние задачи (неблокирующе).
 
-**Возврат:**
+**Returns:**
 - `"pending"` — ещё выполняется.
 - `"ok", result` — завершено успешно.
 - `"error", err` — ошибка (`err` — таблица).
@@ -334,7 +334,7 @@ end
 
 Запрашивает отмену задачи. Отмена кооперативная: задача помечается отменённой, но уже выполняющийся запрос может завершиться на стороне БД.
 
-**Возврат:** `boolean`
+**Returns:** `boolean`
 
 ```lua
 local t = db:query("SELECT pg_sleep(10)")
@@ -345,7 +345,7 @@ t:cancel()
 
 Проверяет, завершена ли задача.
 
-**Возврат:** `boolean`
+**Returns:** `boolean`
 
 ```lua
 if task:is_done() then
@@ -357,7 +357,7 @@ end
 
 Возвращает накопленные события прогресса (если есть) и очищает буфер.
 
-**Возврат:** `table` (массив)
+**Returns:** `table` (массив)
 
 ```lua
 local events = task:progress()
@@ -368,7 +368,7 @@ for _, e in ipairs(events) do PrintTable(e) end
 
 Возвращает числовой ID задачи.
 
-**Возврат:** `number`
+**Returns:** `number`
 
 ```lua
 local t = db:query("SELECT 1")
@@ -411,7 +411,7 @@ print(util.TableToJSON(pool:status()))
 
 Внутренний ID соединения.
 
-**Возврат:** `number`
+**Returns:** `number`
 
 ```lua
 print(db:id())
@@ -421,7 +421,7 @@ print(db:id())
 
 Проверяет, закрыто ли соединение.
 
-**Возврат:** `boolean`
+**Returns:** `boolean`
 
 ```lua
 if db:is_closed() then
@@ -433,7 +433,7 @@ end
 
 Закрывает handle соединения на стороне модуля.
 
-**Возврат:** `boolean`
+**Returns:** `boolean`
 
 ```lua
 db:close()
@@ -448,7 +448,7 @@ print("closed:", ok)
 
 Проверяет, что соединение живо (`SELECT 1`).
 
-**Возврат:** `Task<bool>`
+**Returns:** `Task<bool>`
 
 ```lua
 db:ping(function(ok, err)
@@ -461,14 +461,14 @@ end)
 
 Выполняет SQL-запрос и возвращает строки.
 
-**Параметры:**
+**Parameters:**
 - `sql` (`string`)
 - `params` (`table`, опционально) — массив параметров для `$1..$n`
 - `opts` (`table`, опционально):
   - `as_arrays` (`boolean`) — вернуть каждую строку массивом значений, а не map
   - `columns` (`boolean`) — вернуть `{ columns = [...], rows = [...] }`
 
-**Возврат:** `Task<table>`
+**Returns:** `Task<table>`
 
 ```lua
 db:query("SELECT id, name FROM players WHERE score >= $1 ORDER BY score DESC", { 100 }, function(rows, err)
@@ -499,9 +499,9 @@ end)
 
 Возвращает одну строку или `nil`.
 
-**Параметры:** `sql`, `params?`
+**Parameters:** `sql`, `params?`
 
-**Возврат:** `Task<table|nil>`
+**Returns:** `Task<table|nil>`
 
 ```lua
 db:query_one("SELECT * FROM players WHERE steamid64 = $1", { ply:SteamID64() }, function(row, err)
@@ -521,9 +521,9 @@ end)
 
 Выполняет команду без выборки строк (INSERT/UPDATE/DELETE/DDL).
 
-**Параметры:** `sql`, `params?`
+**Parameters:** `sql`, `params?`
 
-**Возврат:** `Task<table>` (`{ affected_rows = number }`)
+**Returns:** `Task<table>` (`{ affected_rows = number }`)
 
 ```lua
 db:exec("INSERT INTO players(steamid64, name) VALUES ($1, $2)", {
@@ -545,9 +545,9 @@ end)
 
 Подготавливает запрос и возвращает информацию о параметрах/колонках.
 
-**Параметры:** `sql` (`string`)
+**Parameters:** `sql` (`string`)
 
-**Возврат:** `Task<table>` (`{ params = {...}, columns = {...} }`)
+**Returns:** `Task<table>` (`{ params = {...}, columns = {...} }`)
 
 ```lua
 db:prepare("SELECT id, name FROM players WHERE id = $1", function(info, err)
@@ -561,7 +561,7 @@ end)
 
 Подготавливает и выполняет запрос (удобно для повторяющихся запросов в коде).
 
-**Возврат:** `Task<rows>`
+**Returns:** `Task<rows>`
 
 ```lua
 db:query_prepared("SELECT * FROM players WHERE id = $1", { 10 }, function(rows, err)
@@ -574,7 +574,7 @@ end)
 
 Подготавливает и выполняет команду.
 
-**Возврат:** `Task<{ affected_rows = number }>`
+**Returns:** `Task<{ affected_rows = number }>`
 
 ```lua
 db:exec_prepared("UPDATE players SET name = $1 WHERE id = $2", { "NewName", 10 }, function(res)
@@ -586,9 +586,9 @@ end)
 
 Выполняет SQL через simple query protocol. Полезно для multi-statement запросов.
 
-**Параметры:** `sql` (`string`)
+**Parameters:** `sql` (`string`)
 
-**Возврат:** `Task<table>` — массив сообщений `{ type = "row"|"command", ... }`
+**Returns:** `Task<table>` — массив сообщений `{ type = "row"|"command", ... }`
 
 ```lua
 db:simple_query("SELECT 1 AS a; SELECT 2 AS b;", function(messages, err)
@@ -601,9 +601,9 @@ end)
 
 Выполняет набор SQL-команд (без параметров).
 
-**Параметры:** `sql` (`string`)
+**Parameters:** `sql` (`string`)
 
-**Возврат:** `Task<bool>`
+**Returns:** `Task<bool>`
 
 ```lua
 db:batch([[
@@ -623,7 +623,7 @@ end)
 
 Подписка/отписка от PostgreSQL NOTIFY-канала.
 
-**Возврат:** `Task<bool>`
+**Returns:** `Task<bool>`
 
 ```lua
 db:listen("player_events", function(ok, err)
@@ -641,7 +641,7 @@ db:unlisten(nil, function(ok) end) -- UNLISTEN *
 
 Забирает накопленные уведомления из очереди.
 
-**Возврат:** `table` (массив) или `nil, err`
+**Returns:** `table` (массив) или `nil, err`
 
 ```lua
 local notes = db:poll_notifications()
@@ -650,13 +650,13 @@ for _, n in ipairs(notes) do
 end
 ```
 
-> Примечание: в текущей сборке очередь уведомлений не заполняется автоматически из connection loop (ограничение текущей интеграции с tokio-postgres connection). `listen/unlisten` работают как SQL-команды.
+> Note: в текущей сборке очередь уведомлений не заполняется автоматически из connection loop (ограничение текущей интеграции с tokio-postgres connection). `listen/unlisten` работают как SQL-команды.
 
 ### `conn:begin()` / `conn:commit()` / `conn:rollback()`
 
 Управление транзакцией.
 
-**Возврат:** `Task<bool>`
+**Returns:** `Task<bool>`
 
 ```lua
 db:begin(function(_, err)
@@ -677,7 +677,7 @@ db:begin(function(_, err)
 end)
 ```
 
-## Примеры для GMod-сервера
+## GMod server examples
 
 ### Подключение при старте и простой репозиторий
 
@@ -810,7 +810,7 @@ db:copy_out("COPY (SELECT id,name FROM players) TO STDOUT WITH CSV HEADER", func
 end)
 ```
 
-## Типы и параметры
+## Types and parameters
 
 ### Lua -> PostgreSQL (параметры)
 
@@ -841,7 +841,7 @@ db:exec("INSERT INTO events(kind, payload, meta) VALUES ($1, $2, $3)", {
 - `uuid/date/time/timestamp/timestamptz` -> string
 - неизвестный тип -> string/fallback
 
-## Ограничения и безопасность
+## Limitations and safety
 
 - **Привилегии:** модуль выполняется в процессе сервера и имеет доступ к сети от имени процесса. Используйте только доверенный серверный Lua-код.
 - **Секреты:** не хардкодьте пароль в аддоны. Храните строку подключения в `garrysmod/data/` или вне gamedir с ограниченными правами.
@@ -850,6 +850,6 @@ db:exec("INSERT INTO events(kind, payload, meta) VALUES ($1, $2, $3)", {
 - **NOTIFY:** уведомления захватываются connection loop и доступны через `poll_notifications()` (в т.ч. для соединений из pool, т.к. пул переиспользует живые соединения).
 - **Платформы:** целевые платформы — win/linux x86/x64. Сборка проверялась на уровне `cargo check`/`cargo test --lib`; для релиза собирайте под каждый target на соответствующем toolchain/CI.
 
-## Лицензия
+## License
 
 MIT (см. `LICENSE`).
