@@ -143,14 +143,48 @@ unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
             "disable" | "off" | "false" | "0" => {
                 let (client, connection) = config.connect(tokio_postgres::NoTls).await.map_err(pg_err)?;
                 let state = std::sync::Arc::new(conn::ConnState { client, notifications: std::sync::Mutex::new(Vec::new()) });
-                tokio::spawn(async move { let _ = connection.await; });
+                let h = state.clone();
+                tokio::spawn(async move {
+                    let mut conn = connection;
+                    loop {
+                        let msg = std::future::poll_fn(|cx| conn.poll_message(cx)).await;
+                        match msg {
+                            Some(Ok(tokio_postgres::AsyncMessage::Notification(n))) => {
+                                let mut m = std::collections::BTreeMap::new();
+                                m.insert("channel".into(), Value::String(n.channel().to_string()));
+                                m.insert("payload".into(), Value::String(n.payload().to_string()));
+                                m.insert("process_id".into(), Value::Integer(n.process_id() as i64));
+                                if let Ok(mut q) = h.notifications.lock() { q.push(Value::Map(m)); }
+                            }
+                            Some(Ok(_)) => {}
+                            Some(Err(_)) | None => break,
+                        }
+                    }
+                });
                 state
             }
             "require" | "on" | "true" | "1" | "prefer" => {
                 let tls = tokio_postgres_rustls::MakeRustlsConnect::new(make_rustls_config());
                 let (client, connection) = config.connect(tls).await.map_err(pg_err)?;
                 let state = std::sync::Arc::new(conn::ConnState { client, notifications: std::sync::Mutex::new(Vec::new()) });
-                tokio::spawn(async move { let _ = connection.await; });
+                let h = state.clone();
+                tokio::spawn(async move {
+                    let mut conn = connection;
+                    loop {
+                        let msg = std::future::poll_fn(|cx| conn.poll_message(cx)).await;
+                        match msg {
+                            Some(Ok(tokio_postgres::AsyncMessage::Notification(n))) => {
+                                let mut m = std::collections::BTreeMap::new();
+                                m.insert("channel".into(), Value::String(n.channel().to_string()));
+                                m.insert("payload".into(), Value::String(n.payload().to_string()));
+                                m.insert("process_id".into(), Value::Integer(n.process_id() as i64));
+                                if let Ok(mut q) = h.notifications.lock() { q.push(Value::Map(m)); }
+                            }
+                            Some(Ok(_)) => {}
+                            Some(Err(_)) | None => break,
+                        }
+                    }
+                });
                 state
             }
             other => {
