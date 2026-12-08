@@ -46,6 +46,7 @@ unsafe fn gmod13_open(lua: gmod::lua::State) -> i32 {
     register_function(lua, "quote_literal", l_quote_literal);
     register_function(lua, "json_encode", l_json_encode);
     register_function(lua, "json_decode", l_json_decode);
+    register_function(lua, "typed", l_typed);
     register_function(lua, "_drain", l_drain);
     register_null(lua);
 
@@ -107,7 +108,7 @@ unsafe extern "C-unwind" fn l_version(lua: gmod::lua::State) -> i32 {
     1
 }
 
-fn make_rustls_config(root_cert_path: Option<&str>) -> Result<rustls::ClientConfig, Value> {
+fn make_rustls_config(root_cert_path: Option<&str>, client_cert_path: Option<&str>, client_key_path: Option<&str>) -> Result<rustls::ClientConfig, Value> {
     let mut root_store = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = root_cert_path {
         let pem = std::fs::read(path).map_err(|e| value::err_map("tls", Some("tls"), format!("failed to read root_cert: {e}")))?;
@@ -116,9 +117,23 @@ fn make_rustls_config(root_cert_path: Option<&str>) -> Result<rustls::ClientConf
             .map_err(|e| value::err_map("tls", Some("tls"), format!("failed to parse root_cert: {e}")))?;
         for cert in certs { root_store.add(cert).map_err(|e| value::err_map("tls", Some("tls"), format!("invalid root_cert: {e}")))?; }
     }
-    Ok(rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth())
+    let builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
+    let cfg = match (client_cert_path, client_key_path) {
+        (None, None) => builder.with_no_client_auth(),
+        (Some(cert_path), Some(key_path)) => {
+            let cert_pem = std::fs::read(cert_path).map_err(|e| value::err_map("tls", Some("tls"), format!("failed to read client_cert: {e}")))?;
+            let key_pem = std::fs::read(key_path).map_err(|e| value::err_map("tls", Some("tls"), format!("failed to read client_key: {e}")))?;
+            let certs = rustls_pemfile::certs(&mut std::io::Cursor::new(cert_pem)).collect::<Result<Vec<_>, _>>()
+                .map_err(|e| value::err_map("tls", Some("tls"), format!("failed to parse client_cert: {e}")))?;
+            let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(key_pem))
+                .map_err(|e| value::err_map("tls", Some("tls"), format!("failed to parse client_key: {e}")))?
+                .ok_or_else(|| value::err_map("tls", Some("tls"), "client_key not found"))?;
+            builder.with_client_auth_cert(certs, key)
+                .map_err(|e| value::err_map("tls", Some("tls"), format!("invalid client cert/key: {e}")))?
+        }
+        _ => return Err(value::err_map("tls", Some("tls"), "client_cert and client_key must both be set")),
+    };
+    Ok(cfg)
 }
 
 #[gmod::lua_function]
@@ -176,7 +191,9 @@ unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
             }
             "require" | "on" | "true" | "1" | "prefer" => {
                 let root_cert = opts.get("root_cert").and_then(|v| v.as_str()).map(|s| s.to_string());
-                let tls = tokio_postgres_rustls::MakeRustlsConnect::new(make_rustls_config(root_cert.as_deref())?);
+                let client_cert = opts.get("client_cert").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let client_key = opts.get("client_key").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let tls = tokio_postgres_rustls::MakeRustlsConnect::new(make_rustls_config(root_cert.as_deref(), client_cert.as_deref(), client_key.as_deref())?);
                 let (client, connection) = config.connect(tls).await.map_err(pg_err)?;
                 let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()) });
                 let h = state.clone();
@@ -261,7 +278,9 @@ unsafe extern "C-unwind" fn l_create_pool(lua: gmod::lua::State) -> i32 {
         }
         "require" | "on" | "true" | "1" | "prefer" => {
             let root_cert = opts.get("root_cert").and_then(|v| v.as_str()).map(|s| s.to_string());
-            let tls_cfg = match make_rustls_config(root_cert.as_deref()) { Ok(v) => v, Err(e) => return push_error(lua, e) };
+            let client_cert = opts.get("client_cert").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let client_key = opts.get("client_key").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let tls_cfg = match make_rustls_config(root_cert.as_deref(), client_cert.as_deref(), client_key.as_deref()) { Ok(v) => v, Err(e) => return push_error(lua, e) };
             let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg);
             let mgr = deadpool_postgres::Manager::from_config(config, tls, mgr_config);
             deadpool_postgres::Pool::builder(mgr).max_size(max_size).build()
@@ -314,6 +333,18 @@ unsafe extern "C-unwind" fn l_json_decode(lua: gmod::lua::State) -> i32 {
         Ok(v) => { value::from_json(v).push(lua); 1 }
         Err(e) => push_error(lua, value::err_map("json", Some("invalid"), e.to_string())),
     }
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn l_typed(lua: gmod::lua::State) -> i32 {
+    let ty = match util::check_string(lua, 1) { Ok(v) => v, Err(e) => return push_error(lua, e) };
+    // return { __pg_type = ty, value = arg2 }
+    lua.create_table(0, 2);
+    lua.push_string(&ty);
+    lua.set_field(-2, gmod::lua_string!("__pg_type"));
+    lua.push_value(2);
+    lua.set_field(-2, gmod::lua_string!("value"));
+    1
 }
 
 #[gmod::lua_function]

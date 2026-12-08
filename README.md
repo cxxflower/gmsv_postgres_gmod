@@ -168,9 +168,9 @@ db:query("SELECT * FROM users WHERE steamid64 = '" .. ply:SteamID64() .. "'")
 |---|---|---|
 | Загрузка модуля | `gmod13_open/close`, глобальная таблица `postgres`, auto-drain Think hook | — |
 | Async | Tokio runtime, `Task` (`poll/cancel/is_done/progress/id`), callback на main thread | Детальный стриминг прогресса операций (API есть, события пока не публикуются) |
-| Подключение | `connect(connstr, opts?)`, override host/port/user/password/dbname/app_name/timeout, `tls=require/disable` (rustls), `root_cert` | `tls=prefer` ведёт себя как `require`; mTLS client cert/key пока не добавлен |
+| Подключение | `connect(connstr, opts?)`, override host/port/user/password/dbname/app_name/timeout, `tls=require/disable` (rustls), `root_cert`, `client_cert/client_key` | `tls=prefer` ведёт себя как `require` |
 | Запросы | `query`, `query_one`, `exec`, `prepare`, `query_prepared`, `exec_prepared`, `simple_query`, `batch` | Курсоры/портальная постраничная выборка, именованные prepared-handle объекты |
-| Параметры | `$1..$n`, `postgres.NULL`, bool/int/float/string, Lua table -> JSON/JSONB, bytes/bytea | Явные типизированные параметры (`::type` wrapper), SQL arrays как отдельный тип |
+| Параметры | `$1..$n`, `postgres.NULL`, bool/int/float/string, Lua table -> JSON/JSONB, bytes/bytea, `postgres.typed(...)` | SQL arrays как отдельный wire-тип (можно передавать через JSON/SQL) |
 | Результаты | map-строки, `as_arrays`, `columns` metadata, JSON/UUID/date/time/timestamp/bytea | Стриминг больших результатов chunk-by-chunk |
 | Транзакции | `begin/commit/rollback/savepoint/release_savepoint/rollback_to` | `transaction()` helper с автоматическим rollback |
 | LISTEN/NOTIFY | `listen/unlisten/notify`, `poll_notifications()` (очередь, заполняется из connection loop) | Высокоуровневый callback/stream API поверх очереди |

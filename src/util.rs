@@ -255,11 +255,63 @@ pub unsafe fn read_params(lua: gmod::lua::State, index: i32) -> Result<Vec<crate
     Ok(out)
 }
 
+unsafe fn read_typed_param(lua: gmod::lua::State, index: i32) -> Option<Result<crate::params::Param, Value>> {
+    use crate::params::Param;
+    if lua.lua_type(index) != 5 { return None; }
+    let abs = abs_index(lua, index);
+
+    // { __pg_type = "...", value = ... }
+    lua.get_field(abs, gmod::lua_string!("__pg_type"));
+    let has_type = lua.lua_type(-1) == 4;
+    let ty = if has_type { lua.get_string(-1).map(|s| s.into_owned()) } else { None };
+    lua.pop();
+
+    if !has_type { return None; }
+    let ty = ty.unwrap_or_default().to_lowercase();
+
+    lua.get_field(abs, gmod::lua_string!("value"));
+    let val_idx = lua.get_top();
+    let res = (|| -> Result<Param, Value> {
+        match ty.as_str() {
+            "null" => Ok(Param::Null),
+            "bool" | "boolean" => {
+                let v = lua.lua_type(val_idx) == 1 && lua.get_boolean(val_idx);
+                Ok(Param::Bool(v))
+            }
+            "int2" | "smallint" | "int4" | "int" | "integer" | "int8" | "bigint" => {
+                let n = lua.to_number(val_idx);
+                Ok(Param::I64(n as i64))
+            }
+            "float4" | "real" | "float8" | "double" | "double precision" | "numeric" => {
+                Ok(Param::F64(lua.to_number(val_idx)))
+            }
+            "text" | "varchar" | "string" => {
+                Ok(Param::Text(lua.get_string(val_idx).map(|s| s.into_owned()).unwrap_or_default()))
+            }
+            "bytea" | "bytes" => {
+                Ok(Param::Bytes(lua.get_string(val_idx).map(|s| s.as_bytes().to_vec()).unwrap_or_default()))
+            }
+            "json" | "jsonb" => {
+                let json = lua_value_to_json(lua, val_idx, 0)?;
+                Ok(Param::Json(json))
+            }
+            _ => Err(lua_err(format!("unsupported __pg_type: {ty}"))),
+        }
+    })();
+    lua.pop();
+    Some(res)
+}
+
 unsafe fn read_param_value(lua: gmod::lua::State, index: i32) -> Result<crate::params::Param, Value> {
     use crate::params::Param;
     let t = lua.lua_type(index);
     if t == 7 && is_null_sentinel(lua, index) {
         return Ok(Param::Null);
+    }
+    if t == 5 {
+        if let Some(r) = read_typed_param(lua, index) {
+            return r;
+        }
     }
     Ok(match t {
         0 => Param::Null, // nil
@@ -274,7 +326,6 @@ unsafe fn read_param_value(lua: gmod::lua::State, index: i32) -> Result<crate::p
             }
         }
         4 => {
-            // Check for binary? gmod get_string returns string; we treat as text.
             Param::Text(lua.get_string(index).map(|s| s.into_owned()).unwrap_or_default())
         }
         5 => {
