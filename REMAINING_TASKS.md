@@ -1,0 +1,83 @@
+# Remaining tasks
+
+Short checklist of what is **not implemented / verified yet**. Current async helpers, PostgreSQL prepared-statement reuse, `clear_prepared`, `postgres.transaction`, `SQLSTATE 26000` recovery, test isolation, and documentation fixes are already implemented.
+
+## Verification
+
+- [ ] Run smoke tests in a real Garry's Mod server.
+  - `postgres.async`, `postgres.await`, `postgres.transaction`
+  - `libgit2.async`, `libgit2.await` (in `gmsv_libgit2_gmod`)
+  - `_drain`, hooks, module loading, multiple concurrent coroutines
+  - `coroutine.yield across C-call boundary`
+  - `nil, err`, `postgres.NULL`, optional arguments
+  - rollback on sync and async errors
+  - connection pooling
+  - `prepare`, `query_prepared`, `exec_prepared`, `clear_prepared`
+- [ ] Build/test with pinned Rust nightly, not stable + `RUSTC_BOOTSTRAP=1`.
+- [ ] Run `cargo test --all-targets`, not only `cargo test --lib`.
+- [ ] Build release artifacts for Linux/Windows x86/x64.
+- [ ] Test a real schema change and verify `SQLSTATE 26000` retry vs. other PostgreSQL errors.
+
+## `gmsv_postgres_gmod`
+
+- [ ] **Proactive prepared-cache invalidation.** Currently only `SQLSTATE 26000` triggers remove + re-prepare + one retry for `query_prepared` / `exec_prepared`. Not covered:
+  - DDL / schema changes
+  - `DISCARD ALL`, `DEALLOCATE`, external schema changes
+  - reconnect / reset
+  - failed-transaction invalidation
+  - stale cached metadata returned by `prepare`; `db:clear_prepared()` is currently manual
+- [ ] **Named `PreparedStatement`.**
+  - persistent Lua handle
+  - `stmt:query`, `stmt:exec`, `stmt:close`
+  - server-side named `PREPARE` / `EXECUTE` / `DEALLOCATE`
+  - currently optional `name` passed to `prepare` is ignored
+  - cache currently keys exact SQL per connection
+- [ ] **Nested transactions.** `postgres.transaction` has no `SAVEPOINT` helper. Nested calls would otherwise not provide independent rollback.
+- [ ] **Cancellation rework.**
+  - `task:cancel()` only cooperatively changes task status; it does not cancel in-flight work
+  - `task:cancel()` does not automatically call `conn:cancel_request()`
+  - no `JoinHandle::abort`
+  - no PostgreSQL `CancelToken` wiring for query cancellation
+  - no automatic transaction `ROLLBACK`
+  - no guarantee that side effects did not happen
+  - `conn:cancel_request()` exists separately
+- [ ] **Shutdown rework.**
+  - `shutdown()` only sets a flag
+  - no Tokio runtime shutdown
+  - no worker join
+  - no completion draining
+  - no pending-result cleanup
+  - no Lua registry-reference release
+- [ ] **Progress events.** `task:progress()` exists, but detailed progress is not emitted.
+- [ ] **Result metadata.** `prepare` returns parameter type names and result column names; full result-column type metadata is only available through `query(..., { columns = true })`.
+- [ ] **Sled / SQLite backend**, if needed. It is separate from this PostgreSQL module.
+
+## `gmsv_libgit2_gmod`
+
+- [ ] **Cancellation rework.**
+  - `task:cancel()` only sets an `AtomicBool` and discards eventual results; it does not guarantee stopping an in-flight operation
+  - `Remote::stop` exists in `git2` but is not called
+  - no `JoinHandle` abort
+  - no automatic rollback of repository side effects
+  - cancellation currently relies on libgit2 callbacks checking the flag
+- [ ] **Stepped remote operations.** Consider `Remote::connect_auth`, `Remote::download`, `Remote::update_tips`, `Remote::stop`, `Remote::disconnect`, `Remote::stats`, instead of convenience `fetch` / `push` / `pull`.
+- [ ] **Shutdown rework.**
+  - `shutdown()` only signals the flag
+  - no worker joining
+  - no shutdown/job draining
+  - no Lua registry-reference release
+  - worker-loop shutdown/job handling should be checked
+- [ ] **Progress events.** `task:progress()` exists, but transfer progress is not emitted. Current `transfer_progress` callback only checks cancellation.
+- [ ] **Runtime reduction**, only if justified by measurements. Scratch tests did not show that replacing the existing blocking-job pool with `futures::executor::ThreadPool` reduces size; async runtimes do not make blocking libgit2 operations async.
+- [ ] **Smaller optional APIs**, if needed: `open_ext`, `init_ext`, nested async helpers, custom ODB / refdb / transport, named remote handles.
+- [ ] **Named / persistent prepared statements:** not applicable to LibGit2; prepared statements belong to `gmsv_postgres_gmod`.
+
+## Explicitly not chosen
+
+- [ ] Replace current Tokio runtime with `current_thread`, `smol`, `async-std`, `futures`, or `iced`.
+  - `gmsv_postgres` already uses Tokio.
+  - `current_thread` requires correctly pumping the runtime in `_drain`.
+  - full no-Tokio operation requires replacing sockets, TLS, DNS, timeouts, spawning, pooling, and `tokio-postgres` transport.
+  - scratch tests showed no automatic size win.
+- [ ] Rewrite callback API in existing methods. `postgres.async`, `postgres.await`, `libgit2.async`, `libgit2.await`, and `postgres.transaction` can provide linear Lua on top of callbacks without changing every async method.
+- [ ] Claim full correctness without testing real Garry's Mod and relevant production PostgreSQL / Git workflows.
