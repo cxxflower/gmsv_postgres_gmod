@@ -61,8 +61,11 @@ end)
 - `postgres.version()` -> `{ module, driver }`
 - `postgres.connect(connstr, opts?) -> Task<Connection>`
   - `connstr`: строка подключения PostgreSQL (`host=... port=... user=... password=... dbname=...` или URI).
-  - `opts` (опционально): `host`, `port`, `user`, `password`, `dbname`, `application_name`, `connect_timeout` (секунды).
+  - `opts` (опционально): `host`, `port`, `user`, `password`, `dbname`, `application_name`, `connect_timeout` (секунды), `tls`/`ssl` (`disable`|`require`).
   - callback: `function(conn, err)`
+- `postgres.NULL` — sentinel для SQL NULL в параметрах.
+- `postgres.quote_ident(name)` -> string
+- `postgres.quote_literal(value)` -> string
 
 ### `Connection`
 
@@ -70,17 +73,20 @@ end)
 - `conn:is_closed()` -> boolean
 - `conn:close()` -> boolean
 - `conn:ping()` -> `Task<bool>`
-- `conn:query(sql, params?) -> Task<rows>`
+- `conn:query(sql, params?, opts?) -> Task<rows | {columns, rows}>`
+  - `opts`: `as_arrays = bool`, `columns = bool`
 - `conn:query_one(sql, params?) -> Task<row|nil>`
 - `conn:exec(sql, params?) -> Task<{ affected_rows = n }>`
 - `conn:prepare(sql) -> Task<{ params, columns }>`
 - `conn:query_prepared(sql, params?) -> Task<rows>`
 - `conn:exec_prepared(sql, params?) -> Task<{ affected_rows = n }>`
+- `conn:simple_query(sql) -> Task<messages>` (simple protocol, полезно для multi-statement)
+- `conn:batch(sql) -> Task<bool>` (multi-statement без параметров)
 - `conn:begin()` / `conn:commit()` / `conn:rollback()` -> `Task<bool>`
 
-`params` — массив Lua-таблица: `{ 123, "text", true, nil }` (плейсхолдеры `$1`, `$2`, ...).
+`params` — массив Lua-таблица: `{ 123, "text", true, postgres.NULL }` (плейсхолдеры `$1`, `$2`, ...).
 
-`rows` — массив таблиц `{ column = value, ... }`.
+`rows` — массив таблиц `{ column = value, ... }` (или массив массивов при `as_arrays=true`).
 
 ### `Task`
 
@@ -129,9 +135,9 @@ end)
 ## Ограничения
 
 - Только серверная сторона GMod (`gmsv`).
-- Текущая версия использует `NoTls` (TLS можно добавить следующим шагом).
-- Маппинг SQL-типов покрывает основные типы (bool/int/float/text/json/bytea/uuid/date/time/timestamp); неизвестные типы возвращаются строкой/fallback.
-- Параметры передаются как массив Lua (`$1..$n`). Для сложных JSON-параметров передавайте JSON-строкой или Lua-таблицу (таблица кодируется в JSON).
+- TLS поддерживается через `rustls` (`tls = "require"`). Режим `prefer` сейчас ведёт себя как `require`.
+- Маппинг SQL-типов покрывает основные типы (bool/int/float/text/json/jsonb/bytea/uuid/date/time/timestamp); неизвестные типы возвращаются строкой/fallback.
+- Параметры передаются как массив Lua (`$1..$n`). Для SQL NULL используйте `postgres.NULL`. Таблицы Lua в параметрах кодируются как JSON.
 
 ## Лицензия
 

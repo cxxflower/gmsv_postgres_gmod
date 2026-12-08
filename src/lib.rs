@@ -11,13 +11,39 @@ mod value;
 use error::pg_err;
 use value::Value;
 
+#[repr(C)]
+struct NullUd(u8);
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn null_tostring(lua: gmod::lua::State) -> i32 {
+    lua.push_string("postgres.NULL");
+    1
+}
+
+unsafe fn register_null(lua: gmod::lua::State) {
+    lua.create_table(0, 1);
+    lua.push_function(null_tostring);
+    lua.set_field(-2, gmod::lua_string!("__tostring"));
+    lua.push_value(-1);
+    lua.set_field(gmod::lua::LUA_REGISTRYINDEX, gmod::lua_string!("gmsv_postgres.Null"));
+    lua.pop();
+
+    let _ = lua.new_userdata(NullUd(0), None);
+    lua.get_field(gmod::lua::LUA_REGISTRYINDEX, gmod::lua_string!("gmsv_postgres.Null"));
+    lua.set_metatable(-2);
+    lua.set_field(-2, gmod::lua_string!("NULL"));
+}
+
 #[gmod::gmod13_open]
 unsafe fn gmod13_open(lua: gmod::lua::State) -> i32 {
     lua.new_table();
 
     register_function(lua, "version", l_version);
     register_function(lua, "connect", l_connect);
+    register_function(lua, "quote_ident", l_quote_ident);
+    register_function(lua, "quote_literal", l_quote_literal);
     register_function(lua, "_drain", l_drain);
+    register_null(lua);
 
     lua.set_global(gmod::lua_string!("postgres"));
 
@@ -77,6 +103,13 @@ unsafe extern "C-unwind" fn l_version(lua: gmod::lua::State) -> i32 {
     1
 }
 
+fn make_rustls_config() -> rustls::ClientConfig {
+    let root_store = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    rustls::ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth()
+}
+
 #[gmod::lua_function]
 unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
     let connstr = match util::check_string(lua, 1) {
@@ -87,10 +120,9 @@ unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
     let callback = util::opt_callback(lua, 2).or_else(|| util::opt_callback(lua, 3));
 
     let id = runtime::submit(callback, move |ctx| async move {
-        ctx.check_cancelled().map_err(|e| e)?;
-        let config: tokio_postgres::Config = connstr.parse().map_err(|e: tokio_postgres::Error| pg_err(e))?;
+        ctx.check_cancelled()?;
+        let config: tokio_postgres::Config = connstr.parse().map_err(pg_err)?;
 
-        // opts can override common fields
         let mut config = config;
         if let Some(v) = opts.get("host").and_then(|v| v.as_str()) { config.host(v); }
         if let Some(v) = opts.get("port").and_then(|v| v.as_f64()) { config.port(v as u16); }
@@ -102,21 +134,57 @@ unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
             config.connect_timeout(std::time::Duration::from_secs_f64(v.max(0.0)));
         }
 
-        let (client, connection) = config.connect(tokio_postgres::NoTls).await.map_err(pg_err)?;
+        let tls_mode = opts.get("tls").and_then(|v| v.as_str())
+            .or_else(|| opts.get("ssl").and_then(|v| v.as_str()))
+            .unwrap_or("disable")
+            .to_ascii_lowercase();
 
-        // Drive the connection in background.
-        tokio::spawn(async move {
-            if let Err(_e) = connection.await {
-                // Connection closed/error; queries will fail on client side.
+        let client = match tls_mode.as_str() {
+            "disable" | "off" | "false" | "0" => {
+                let (client, connection) = config.connect(tokio_postgres::NoTls).await.map_err(pg_err)?;
+                tokio::spawn(async move { let _ = connection.await; });
+                client
             }
-        });
+            "require" | "on" | "true" | "1" | "prefer" => {
+                let tls = tokio_postgres_rustls::MakeRustlsConnect::new(make_rustls_config());
+                let (client, connection) = config.connect(tls).await.map_err(pg_err)?;
+                tokio::spawn(async move { let _ = connection.await; });
+                client
+            }
+            other => {
+                return Err(crate::value::err_map("invalid_argument", Some("invalid"), format!("unsupported tls mode: {other} (use disable/require)")));
+            }
+        };
 
-        ctx.check_cancelled().map_err(|e| e)?;
+        ctx.check_cancelled()?;
         let id = conn::insert(client);
         Ok(Value::Conn(id))
     });
 
     task::push_task_userdata(lua, id);
+    1
+}
+
+fn quote_ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+fn quote_literal(s: &str) -> String {
+    // Standard SQL string literal; doubles single quotes.
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn l_quote_ident(lua: gmod::lua::State) -> i32 {
+    let s = match util::check_string(lua, 1) { Ok(v) => v, Err(e) => return push_error(lua, e) };
+    lua.push_string(&quote_ident(&s));
+    1
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn l_quote_literal(lua: gmod::lua::State) -> i32 {
+    let s = match util::check_string(lua, 1) { Ok(v) => v, Err(e) => return push_error(lua, e) };
+    lua.push_string(&quote_literal(&s));
     1
 }
 
@@ -139,4 +207,21 @@ unsafe extern "C-unwind" fn l_drain(lua: gmod::lua::State) -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_ident_escapes_quotes() {
+        assert_eq!(quote_ident("user"), "\"user\"");
+        assert_eq!(quote_ident("weird\"name"), "\"weird\"\"name\"");
+    }
+
+    #[test]
+    fn quote_literal_escapes_single_quotes() {
+        assert_eq!(quote_literal("hello"), "'hello'");
+        assert_eq!(quote_literal("o'clock"), "'o''clock'");
+    }
 }

@@ -223,6 +223,19 @@ unsafe fn read_array(lua: gmod::lua::State, index: i32, depth: i32) -> Vec<OptVa
     out
 }
 
+unsafe fn is_null_sentinel(lua: gmod::lua::State, index: i32) -> bool {
+    if lua.lua_type(index) != 7 { // userdata
+        return false;
+    }
+    if lua.get_metatable(index) == 0 {
+        return false;
+    }
+    lua.get_field(gmod::lua::LUA_REGISTRYINDEX, gmod::lua_string!("gmsv_postgres.Null"));
+    let eq = lua.equal(-1, -2);
+    lua.pop_n(2);
+    eq
+}
+
 pub unsafe fn read_params(lua: gmod::lua::State, index: i32) -> Result<Vec<crate::params::Param>, Value> {
     if lua.is_none_or_nil(index) {
         return Ok(Vec::new());
@@ -245,22 +258,26 @@ pub unsafe fn read_params(lua: gmod::lua::State, index: i32) -> Result<Vec<crate
 unsafe fn read_param_value(lua: gmod::lua::State, index: i32) -> Result<crate::params::Param, Value> {
     use crate::params::Param;
     let t = lua.lua_type(index);
+    if t == 7 && is_null_sentinel(lua, index) {
+        return Ok(Param::Null);
+    }
     Ok(match t {
         0 => Param::Null, // nil
         1 => Param::Bool(lua.get_boolean(index)),
         3 => {
             let n = lua.to_number(index);
             if n.is_finite() && (n.fract() == 0.0) && n >= (i64::MIN as f64) && n <= (i64::MAX as f64) {
-                // prefer integer when exact
                 let i = n as i64;
                 if (i as f64) == n { Param::I64(i) } else { Param::F64(n) }
             } else {
                 Param::F64(n)
             }
         }
-        4 => Param::Text(lua.get_string(index).map(|s| s.into_owned()).unwrap_or_default()),
+        4 => {
+            // Check for binary? gmod get_string returns string; we treat as text.
+            Param::Text(lua.get_string(index).map(|s| s.into_owned()).unwrap_or_default())
+        }
         5 => {
-            // table: encode as JSON (object/array)
             let json = lua_table_to_json(lua, index, 0)?;
             Param::Json(json)
         }

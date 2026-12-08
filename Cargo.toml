@@ -10,13 +10,17 @@ crate-type = ["cdylib"]
 
 [dependencies]
 gmod = { version = "17.0.3", default-features = false }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
-tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-uuid-1", "with-chrono-0_4"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-uuid-1", "with-chrono-0_4", "runtime"] }
 postgres-types = { version = "0.2", features = ["with-serde_json-1", "with-uuid-1", "with-chrono-0_4"] }
 serde_json = "1"
 bytes = "1"
 uuid = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+tokio-postgres-rustls = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+rustls-pki-types = "1"
 
 [profile.release]
 codegen-units = 1

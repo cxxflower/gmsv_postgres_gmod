@@ -130,6 +130,8 @@ unsafe fn register_conn_methods(lua: gmod::lua::State) {
     push_method(lua, c"commit", conn_commit);
     push_method(lua, c"rollback", conn_rollback);
     push_method(lua, c"ping", conn_ping);
+    push_method(lua, c"simple_query", conn_simple_query);
+    push_method(lua, c"batch", conn_batch);
 }
 
 unsafe fn push_task_async<F, Fut>(lua: gmod::lua::State, job: F) -> i32
@@ -216,8 +218,32 @@ fn json_to_value(v: serde_json::Value) -> Value {
     }
 }
 
-fn rows_to_value(rows: Vec<Row>) -> Value {
-    Value::Array(rows.iter().map(row_to_value).collect())
+fn row_to_array_value(row: &Row) -> Value {
+    let mut arr = Vec::with_capacity(row.columns().len());
+    for i in 0..row.columns().len() {
+        arr.push(pg_value_to_lua(row, i));
+    }
+    Value::Array(arr)
+}
+
+fn rows_to_value(rows: Vec<Row>, as_arrays: bool) -> Value {
+    if as_arrays {
+        Value::Array(rows.iter().map(row_to_array_value).collect())
+    } else {
+        Value::Array(rows.iter().map(row_to_value).collect())
+    }
+}
+
+fn columns_value(rows: &[Row]) -> Value {
+    if rows.is_empty() {
+        return Value::Array(Vec::new());
+    }
+    Value::Array(rows[0].columns().iter().map(|c| {
+        let mut m = BTreeMap::new();
+        m.insert("name".into(), Value::String(c.name().to_string()));
+        m.insert("type".into(), Value::String(c.type_().name().to_string()));
+        Value::Map(m)
+    }).collect())
 }
 
 fn params_as_refs(params: &[Param]) -> Vec<&(dyn tokio_postgres::types::ToSql + Sync)> {
@@ -260,11 +286,21 @@ unsafe extern "C-unwind" fn conn_query(lua: gmod::lua::State) -> i32 {
     let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
     let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
     let params = match crate::util::read_params(lua, 3) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let opts = crate::util::opt_table_options(lua, 4);
+    let as_arrays = opts.get("as_arrays").and_then(|v| v.as_bool()).unwrap_or(false);
+    let with_columns = opts.get("columns").and_then(|v| v.as_bool()).unwrap_or(false);
     push_task_async(lua, move |_ctx| async move {
         let client = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
         let refs = params_as_refs(&params);
         let rows = client.query(&sql, &refs).await.map_err(pg_err)?;
-        Ok(rows_to_value(rows))
+        if with_columns {
+            let mut m = BTreeMap::new();
+            m.insert("columns".into(), columns_value(&rows));
+            m.insert("rows".into(), rows_to_value(rows, as_arrays));
+            Ok(Value::Map(m))
+        } else {
+            Ok(rows_to_value(rows, as_arrays))
+        }
     })
 }
 
@@ -367,7 +403,7 @@ unsafe extern "C-unwind" fn conn_query_prepared(lua: gmod::lua::State) -> i32 {
         let stmt = client.prepare(&sql).await.map_err(pg_err)?;
         let refs = params_as_refs(&params);
         let rows = client.query(&stmt, &refs).await.map_err(pg_err)?;
-        Ok(rows_to_value(rows))
+        Ok(rows_to_value(rows, false))
     })
 }
 
@@ -384,5 +420,51 @@ unsafe extern "C-unwind" fn conn_exec_prepared(lua: gmod::lua::State) -> i32 {
         let mut m = BTreeMap::new();
         m.insert("affected_rows".into(), Value::Integer(affected as i64));
         Ok(Value::Map(m))
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_simple_query(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let client = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let messages = client.simple_query(&sql).await.map_err(pg_err)?;
+        let mut out = Vec::new();
+        for msg in messages {
+            match msg {
+                tokio_postgres::SimpleQueryMessage::Row(row) => {
+                    let mut m = BTreeMap::new();
+                    for col in row.columns() {
+                        let name = col.name().to_string();
+                        let val = row.get(col.name()).map(|s| Value::String(s.to_string())).unwrap_or(Value::Nil);
+                        m.insert(name, val);
+                    }
+                    let mut wrap = BTreeMap::new();
+                    wrap.insert("type".into(), Value::String("row".into()));
+                    wrap.insert("data".into(), Value::Map(m));
+                    out.push(Value::Map(wrap));
+                }
+                tokio_postgres::SimpleQueryMessage::CommandComplete(n) => {
+                    let mut wrap = BTreeMap::new();
+                    wrap.insert("type".into(), Value::String("command".into()));
+                    wrap.insert("rows".into(), Value::Integer(n as i64));
+                    out.push(Value::Map(wrap));
+                }
+                _ => {}
+            }
+        }
+        Ok(Value::Array(out))
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_batch(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let client = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        client.batch_execute(&sql).await.map_err(pg_err)?;
+        Ok(Value::Bool(true))
     })
 }
