@@ -1,6 +1,7 @@
 #![allow(unsafe_op_in_unsafe_fn, dead_code)]
 
 mod conn;
+mod pool;
 mod error;
 mod params;
 mod runtime;
@@ -40,6 +41,7 @@ unsafe fn gmod13_open(lua: gmod::lua::State) -> i32 {
 
     register_function(lua, "version", l_version);
     register_function(lua, "connect", l_connect);
+    register_function(lua, "create_pool", l_create_pool);
     register_function(lua, "quote_ident", l_quote_ident);
     register_function(lua, "quote_literal", l_quote_literal);
     register_function(lua, "json_encode", l_json_encode);
@@ -105,11 +107,18 @@ unsafe extern "C-unwind" fn l_version(lua: gmod::lua::State) -> i32 {
     1
 }
 
-fn make_rustls_config() -> rustls::ClientConfig {
-    let root_store = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder()
+fn make_rustls_config(root_cert_path: Option<&str>) -> Result<rustls::ClientConfig, Value> {
+    let mut root_store = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = root_cert_path {
+        let pem = std::fs::read(path).map_err(|e| value::err_map("tls", Some("tls"), format!("failed to read root_cert: {e}")))?;
+        let mut cursor = std::io::Cursor::new(pem);
+        let certs: Vec<_> = rustls_pemfile::certs(&mut cursor).collect::<Result<Vec<_>, _>>()
+            .map_err(|e| value::err_map("tls", Some("tls"), format!("failed to parse root_cert: {e}")))?;
+        for cert in certs { root_store.add(cert).map_err(|e| value::err_map("tls", Some("tls"), format!("invalid root_cert: {e}")))?; }
+    }
+    Ok(rustls::ClientConfig::builder()
         .with_root_certificates(root_store)
-        .with_no_client_auth()
+        .with_no_client_auth())
 }
 
 #[gmod::lua_function]
@@ -144,7 +153,7 @@ unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
         let state: std::sync::Arc<conn::ConnState> = match tls_mode.as_str() {
             "disable" | "off" | "false" | "0" => {
                 let (client, connection) = config.connect(tokio_postgres::NoTls).await.map_err(pg_err)?;
-                let state = std::sync::Arc::new(conn::ConnState { client, notifications: std::sync::Mutex::new(Vec::new()) });
+                let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()) });
                 let h = state.clone();
                 tokio::spawn(async move {
                     let mut conn = connection;
@@ -166,9 +175,10 @@ unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
                 state
             }
             "require" | "on" | "true" | "1" | "prefer" => {
-                let tls = tokio_postgres_rustls::MakeRustlsConnect::new(make_rustls_config());
+                let root_cert = opts.get("root_cert").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let tls = tokio_postgres_rustls::MakeRustlsConnect::new(make_rustls_config(root_cert.as_deref())?);
                 let (client, connection) = config.connect(tls).await.map_err(pg_err)?;
-                let state = std::sync::Arc::new(conn::ConnState { client, notifications: std::sync::Mutex::new(Vec::new()) });
+                let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()) });
                 let h = state.clone();
                 tokio::spawn(async move {
                     let mut conn = connection;
@@ -210,6 +220,65 @@ fn quote_ident(s: &str) -> String {
 fn quote_literal(s: &str) -> String {
     // Standard SQL string literal; doubles single quotes.
     format!("'{}'", s.replace('\'', "''"))
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn l_create_pool(lua: gmod::lua::State) -> i32 {
+    let connstr = match util::check_string(lua, 1) {
+        Ok(v) => v,
+        Err(e) => return push_error(lua, e),
+    };
+    let opts = util::opt_table_options(lua, 2);
+
+    let mut config: tokio_postgres::Config = match connstr.parse() {
+        Ok(c) => c,
+        Err(e) => return push_error(lua, pg_err(e)),
+    };
+    if let Some(v) = opts.get("host").and_then(|v| v.as_str()) { config.host(v); }
+    if let Some(v) = opts.get("port").and_then(|v| v.as_f64()) { config.port(v as u16); }
+    if let Some(v) = opts.get("user").and_then(|v| v.as_str()) { config.user(v); }
+    if let Some(v) = opts.get("password").and_then(|v| v.as_str()) { config.password(v); }
+    if let Some(v) = opts.get("dbname").and_then(|v| v.as_str()) { config.dbname(v); }
+    if let Some(v) = opts.get("application_name").and_then(|v| v.as_str()) { config.application_name(v); }
+    if let Some(v) = opts.get("connect_timeout").and_then(|v| v.as_f64()) {
+        config.connect_timeout(std::time::Duration::from_secs_f64(v.max(0.0)));
+    }
+
+    let max_size = opts.get("max_size").and_then(|v| v.as_f64()).unwrap_or(10.0).max(1.0) as usize;
+    let tls_mode = opts.get("tls").and_then(|v| v.as_str())
+        .or_else(|| opts.get("ssl").and_then(|v| v.as_str()))
+        .unwrap_or("disable")
+        .to_ascii_lowercase();
+
+    let mgr_config = deadpool_postgres::ManagerConfig {
+        recycling_method: deadpool_postgres::RecyclingMethod::Fast,
+    };
+
+    let pool = match tls_mode.as_str() {
+        "disable" | "off" | "false" | "0" => {
+            let mgr = deadpool_postgres::Manager::from_config(config, tokio_postgres::NoTls, mgr_config);
+            deadpool_postgres::Pool::builder(mgr).max_size(max_size).build()
+        }
+        "require" | "on" | "true" | "1" | "prefer" => {
+            let root_cert = opts.get("root_cert").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let tls_cfg = match make_rustls_config(root_cert.as_deref()) { Ok(v) => v, Err(e) => return push_error(lua, e) };
+            let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg);
+            let mgr = deadpool_postgres::Manager::from_config(config, tls, mgr_config);
+            deadpool_postgres::Pool::builder(mgr).max_size(max_size).build()
+        }
+        other => {
+            return push_error(lua, value::err_map("invalid_argument", Some("invalid"), format!("unsupported tls mode: {other} (use disable/require)")));
+        }
+    };
+
+    let pool = match pool {
+        Ok(p) => p,
+        Err(e) => return push_error(lua, value::err_map("pool", Some("pool"), e.to_string())),
+    };
+
+    let id = pool::insert(pool);
+    pool::push_pool_userdata(lua, id);
+    1
 }
 
 #[gmod::lua_function]

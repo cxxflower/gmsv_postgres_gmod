@@ -168,13 +168,14 @@ db:query("SELECT * FROM users WHERE steamid64 = '" .. ply:SteamID64() .. "'")
 |---|---|---|
 | Загрузка модуля | `gmod13_open/close`, глобальная таблица `postgres`, auto-drain Think hook | — |
 | Async | Tokio runtime, `Task` (`poll/cancel/is_done/progress/id`), callback на main thread | Детальный стриминг прогресса операций (API есть, события пока не публикуются) |
-| Подключение | `connect(connstr, opts?)`, override host/port/user/password/dbname/app_name/timeout, `tls=require/disable` (rustls) | `tls=prefer` ведёт себя как `require`; клиентские сертификаты/mTLS не настроены |
+| Подключение | `connect(connstr, opts?)`, override host/port/user/password/dbname/app_name/timeout, `tls=require/disable` (rustls), `root_cert` | `tls=prefer` ведёт себя как `require`; mTLS client cert/key пока не добавлен |
 | Запросы | `query`, `query_one`, `exec`, `prepare`, `query_prepared`, `exec_prepared`, `simple_query`, `batch` | Курсоры/портальная постраничная выборка, именованные prepared-handle объекты |
 | Параметры | `$1..$n`, `postgres.NULL`, bool/int/float/string, Lua table -> JSON/JSONB, bytes/bytea | Явные типизированные параметры (`::type` wrapper), SQL arrays как отдельный тип |
 | Результаты | map-строки, `as_arrays`, `columns` metadata, JSON/UUID/date/time/timestamp/bytea | Стриминг больших результатов chunk-by-chunk |
 | Транзакции | `begin/commit/rollback/savepoint/release_savepoint/rollback_to` | `transaction()` helper с автоматическим rollback |
 | LISTEN/NOTIFY | `listen/unlisten/notify`, `poll_notifications()` (очередь, заполняется из connection loop) | Высокоуровневый callback/stream API поверх очереди |
-| Утилиты | `version`, `quote_ident/quote_literal`, `json_encode/json_decode`, `ping`, `close/is_closed/id`, `copy_in/copy_out` | server-side cancel token object, pool (`deadpool-postgres`) |
+| Pool | `create_pool`, `pool:acquire/status/close` (deadpool-postgres) | Автопрогрев/healthcheck hooks |
+| Утилиты | `version`, `quote_ident/quote_literal`, `json_encode/json_decode`, `ping`, `close/is_closed/id`, `copy_in/copy_out` | server-side cancel token object |
 
 ## Lua API: глобальный модуль
 
@@ -373,6 +374,30 @@ for _, e in ipairs(events) do PrintTable(e) end
 local t = db:query("SELECT 1")
 print("task id:", t:id())
 ```
+
+### `postgres.create_pool(connstr, opts?)`
+
+Создаёт пул соединений (`deadpool-postgres`).
+
+```lua
+local pool = postgres.create_pool("host=127.0.0.1 user=gmod dbname=gmod password=secret", {
+    max_size = 5,
+    tls = "disable",
+})
+
+pool:acquire(function(db, err)
+    if err then print(err.message) return end
+    db:query("SELECT 1", function(rows) PrintTable(rows) end)
+end)
+
+print(util.TableToJSON(pool:status()))
+```
+
+## Lua API: Pool
+
+- `pool:acquire()` -> `Task<Connection>`
+- `pool:status()` -> `{ max_size, size, available, waiting }`
+- `pool:close()` / `pool:id()`
 
 ## Lua API: Connection
 
