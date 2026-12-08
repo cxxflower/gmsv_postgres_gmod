@@ -32,6 +32,7 @@ pub struct ConnState {
     pub cancel_token: Option<tokio_postgres::CancelToken>,
     pub cancel_connector: CancelConnector,
     pub pool_id: Mutex<Option<u64>>,
+    pub prepared: Mutex<BTreeMap<String, tokio_postgres::Statement>>,
 }
 
 pub type ConnHandle = Arc<ConnState>;
@@ -63,7 +64,7 @@ pub fn insert_state(state: ConnState) -> u64 {
 
 pub fn insert(client: Client) -> u64 {
     let cancel_token = Some(client.cancel_token());
-    insert_state(ConnState { client: ClientKind::Direct(client), notifications: Mutex::new(Vec::new()), cancel_token, cancel_connector: CancelConnector::NoTls, pool_id: Mutex::new(None) })
+    insert_state(ConnState { client: ClientKind::Direct(client), notifications: Mutex::new(Vec::new()), cancel_token, cancel_connector: CancelConnector::NoTls, pool_id: Mutex::new(None), prepared: Mutex::new(BTreeMap::new()) })
 }
 
 pub fn get(id: u64) -> Option<ConnHandle> {
@@ -184,6 +185,7 @@ unsafe fn register_conn_methods(lua: gmod::lua::State) {
     push_method(lua, c"prepare", conn_prepare);
     push_method(lua, c"query_prepared", conn_query_prepared);
     push_method(lua, c"exec_prepared", conn_exec_prepared);
+    push_method(lua, c"clear_prepared", conn_clear_prepared);
     push_method(lua, c"begin", conn_begin);
     push_method(lua, c"commit", conn_commit);
     push_method(lua, c"rollback", conn_rollback);
@@ -322,6 +324,27 @@ fn params_as_refs(params: &[Param]) -> Vec<&(dyn tokio_postgres::types::ToSql + 
     params.iter().map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync)).collect()
 }
 
+async fn prepared_statement(
+    client: &Client,
+    cache: &Mutex<BTreeMap<String, tokio_postgres::Statement>>,
+    sql: &str,
+) -> GResult<tokio_postgres::Statement> {
+    if let Some(stmt) = cache.lock().map_err(|_| internal_err("prepared lock poisoned"))?.get(sql).cloned() {
+        return Ok(stmt);
+    }
+
+    let stmt = client.prepare(sql).await.map_err(pg_err)?;
+    let mut cache = cache.lock().map_err(|_| internal_err("prepared lock poisoned"))?;
+
+    // Another task may have prepared the same SQL while we were waiting.
+    if let Some(existing) = cache.get(sql).cloned() {
+        return Ok(existing);
+    }
+
+    cache.insert(sql.to_owned(), stmt.clone());
+    Ok(stmt)
+}
+
 #[gmod::lua_function]
 unsafe extern "C-unwind" fn conn_id(lua: gmod::lua::State) -> i32 {
     match get_conn_id(lua, 1) {
@@ -458,19 +481,27 @@ unsafe extern "C-unwind" fn conn_rollback(lua: gmod::lua::State) -> i32 {
 unsafe extern "C-unwind" fn conn_prepare(lua: gmod::lua::State) -> i32 {
     let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
     let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
-    let name = crate::util::opt_string(lua, 3);
+    // Optional name is accepted for backwards compatibility; prepared statements are cached by SQL.
+    let _name = crate::util::opt_string(lua, 3);
     push_task_async(lua, move |_ctx| async move {
         let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
         let client = state.client.client();
-        let stmt = match name {
-            Some(_name) => client.prepare_typed(&sql, &[]).await.map_err(pg_err)?,
-            None => client.prepare(&sql).await.map_err(pg_err)?,
-        };
+        let stmt = prepared_statement(client, &state.prepared, &sql).await?;
         let mut m = BTreeMap::new();
         m.insert("params".into(), Value::Array(stmt.params().iter().map(|t| Value::String(t.name().to_string())).collect()));
         m.insert("columns".into(), Value::Array(stmt.columns().iter().map(|c| Value::String(c.name().to_string())).collect()));
         Ok(Value::Map(m))
     })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_clear_prepared(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let state = match get(id) { Some(state) => state, None => { lua.push_nil(); lua_err("connection handle is invalid or closed").push(lua); return 2; } };
+    let mut prepared = match state.prepared.lock() { Ok(prepared) => prepared, Err(_) => { lua.push_nil(); internal_err("prepared lock poisoned").push(lua); return 2; } };
+    prepared.clear();
+    lua.push_boolean(true);
+    1
 }
 
 #[gmod::lua_function]
@@ -481,7 +512,7 @@ unsafe extern "C-unwind" fn conn_query_prepared(lua: gmod::lua::State) -> i32 {
     push_task_async(lua, move |_ctx| async move {
         let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
         let client = state.client.client();
-        let stmt = client.prepare(&sql).await.map_err(pg_err)?;
+        let stmt = prepared_statement(client, &state.prepared, &sql).await?;
         let refs = params_as_refs(&params);
         let rows = client.query(&stmt, &refs).await.map_err(pg_err)?;
         Ok(rows_to_value(rows, false))
@@ -496,7 +527,7 @@ unsafe extern "C-unwind" fn conn_exec_prepared(lua: gmod::lua::State) -> i32 {
     push_task_async(lua, move |_ctx| async move {
         let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
         let client = state.client.client();
-        let stmt = client.prepare(&sql).await.map_err(pg_err)?;
+        let stmt = prepared_statement(client, &state.prepared, &sql).await?;
         let refs = params_as_refs(&params);
         let affected = client.execute(&stmt, &refs).await.map_err(pg_err)?;
         let mut m = BTreeMap::new();
@@ -749,4 +780,28 @@ unsafe extern "C-unwind" fn conn_copy_in(lua: gmod::lua::State) -> i32 {
         m.insert("rows".into(), Value::Integer(rows as i64));
         Ok(Value::Map(m))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prepared_statement_reuses_server_statement_when_database_url_is_set() {
+        let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else { return };
+        let (client, connection) = tokio_postgres::connect(&database_url, tokio_postgres::NoTls)
+            .await
+            .expect("connect to TEST_DATABASE_URL");
+        tokio::spawn(async move { let _ = connection.await; });
+
+        let cache = Mutex::new(BTreeMap::new());
+        let sql = "SELECT $1::int8".to_string();
+        let _first = prepared_statement(&client, &cache, &sql).await.expect("first prepare");
+        let _second = prepared_statement(&client, &cache, &sql).await.expect("reuse prepare");
+
+        let check_sql = "SELECT count(*)::int8 FROM pg_prepared_statements WHERE statement = $1";
+        let row = client.query_one(check_sql, &[&sql]).await.expect("inspect prepared statements");
+        let count: i64 = row.try_get(0).expect("count");
+        assert_eq!(count, 1);
+    }
 }

@@ -112,6 +112,7 @@ async fn connect_new(cfg: &PoolConfig) -> Result<Arc<crate::conn::ConnState>, Va
                 cancel_token: Some(token),
                 cancel_connector: crate::conn::CancelConnector::NoTls,
                 pool_id: std::sync::Mutex::new(None),
+                prepared: Mutex::new(BTreeMap::new()),
             });
             let h = state.clone();
             tokio::spawn(async move {
@@ -145,6 +146,7 @@ async fn connect_new(cfg: &PoolConfig) -> Result<Arc<crate::conn::ConnState>, Va
                 cancel_token: Some(token),
                 cancel_connector,
                 pool_id: std::sync::Mutex::new(None),
+                prepared: Mutex::new(BTreeMap::new()),
             });
             let h = state.clone();
             tokio::spawn(async move {

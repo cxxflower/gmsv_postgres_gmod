@@ -49,6 +49,7 @@ unsafe fn gmod13_open(lua: gmod::lua::State) -> i32 {
     register_function(lua, "typed", l_typed);
     register_function(lua, "_drain", l_drain);
     register_null(lua);
+    register_async_helpers(lua);
 
     lua.set_global(gmod::lua_string!("postgres"));
 
@@ -66,6 +67,13 @@ unsafe fn register_function(lua: gmod::lua::State, name: &str, f: unsafe extern 
     lua.push_function(f);
     let cname = std::ffi::CString::new(name).unwrap();
     lua.set_field(-2, cname.as_ptr());
+}
+
+unsafe fn register_async_helpers(lua: gmod::lua::State) {
+    lua.push_value(-1);
+    lua.load_buffer(include_str!("async.lua").as_bytes(), gmod::lua_string!("gmsv_postgres.async"))
+        .expect("load built-in async helpers");
+    let _ = lua.pcall_ignore(1, 0);
 }
 
 unsafe fn register_think_hook(lua: gmod::lua::State) {
@@ -170,7 +178,7 @@ unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
                 let (client, connection) = config.connect(tokio_postgres::NoTls).await.map_err(pg_err)?;
                 let cancel_token = Some(client.cancel_token());
                 let cancel_connector = conn::CancelConnector::NoTls;
-                let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()), cancel_token, cancel_connector, pool_id: std::sync::Mutex::new(None) });
+                let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()), cancel_token, cancel_connector, pool_id: std::sync::Mutex::new(None), prepared: std::sync::Mutex::new(std::collections::BTreeMap::new()) });
                 let h = state.clone();
                 tokio::spawn(async move {
                     let mut conn = connection;
@@ -199,7 +207,7 @@ unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
                 let cancel_connector = conn::CancelConnector::Rustls(tls.clone());
                 let (client, connection) = config.connect(tls).await.map_err(pg_err)?;
                 let cancel_token = Some(client.cancel_token());
-                let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()), cancel_token, cancel_connector, pool_id: std::sync::Mutex::new(None) });
+                let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()), cancel_token, cancel_connector, pool_id: std::sync::Mutex::new(None), prepared: std::sync::Mutex::new(std::collections::BTreeMap::new()) });
                 let h = state.clone();
                 tokio::spawn(async move {
                     let mut conn = connection;

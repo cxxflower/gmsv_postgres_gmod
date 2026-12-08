@@ -118,6 +118,69 @@ postgres.connect("host=127.0.0.1 user=gmod password=secret dbname=gmod", functio
 end)
 ```
 
+### Linear code: `async` + `await`
+
+`postgres.async` runs a function in a coroutine. `postgres.await` accepts a function which receives one `done` callback; it returns the callback arguments unchanged. Postgres async operations call `done(value, nil)` or `done(nil, err)`.
+
+```lua
+local function await_query(db, sql, params)
+    return postgres.await(function(done)
+        return db:query(sql, params or {}, done)
+    end)
+end
+
+postgres.async(function()
+    local db, err = postgres.await(function(done)
+        return postgres.connect("host=127.0.0.1 user=gmod dbname=gmod", done)
+    end)
+    assert(not err, err and err.message or "connect failed")
+
+    local rows, query_err = await_query(db, "SELECT id, name FROM players WHERE id = $1", { 10 })
+    assert(not query_err, query_err and query_err.message or "query failed")
+
+    for _, row in ipairs(rows) do
+        print(row.id, row.name)
+    end
+
+    db:close()
+end)
+```
+
+Transactions no longer need nested callbacks. On every error, roll back before returning:
+
+```lua
+postgres.async(function()
+    local db, err = postgres.await(function(cb) return postgres.connect(connstr, cb) end)
+    assert(not err, err and err.message or err)
+
+    local _, tx_err
+    _, tx_err = postgres.await(function(cb) return db:begin(cb) end)
+    if not tx_err then
+        _, tx_err = postgres.await(function(cb)
+            return db:exec("UPDATE bank SET balance = balance - 100 WHERE id = $1", { 1 }, cb)
+        end)
+    end
+    if not tx_err then
+        _, tx_err = postgres.await(function(cb)
+            return db:exec("UPDATE bank SET balance = balance + 100 WHERE id = $1", { 2 }, cb)
+        end)
+    end
+
+    if tx_err then
+        postgres.await(function(cb) return db:rollback(cb) end)
+        db:close()
+        error(tx_err.message or tx_err, 0)
+    end
+
+    local _, commit_err = postgres.await(function(cb) return db:commit(cb) end)
+    if commit_err then
+        postgres.await(function(cb) return db:rollback(cb) end)
+    end
+    db:close()
+    assert(not commit_err, commit_err and commit_err.message or commit_err)
+end)
+```
+
 ### Возврат ошибок
 
 - Синхронные ошибки аргументов: обычно `nil, err`.
@@ -169,7 +232,7 @@ db:query("SELECT * FROM users WHERE steamid64 = '" .. ply:SteamID64() .. "'")
 | Загрузка модуля | `gmod13_open/close`, глобальная таблица `postgres`, auto-drain Think hook | — |
 | Async | Tokio runtime, `Task` (`poll/cancel/is_done/progress/id`), callback на main thread | Детальный стриминг прогресса операций (API есть, события пока не публикуются) |
 | Подключение | `connect(connstr, opts?)`, override host/port/user/password/dbname/app_name/timeout, `tls=require/disable` (rustls), `root_cert`, `client_cert/client_key` | `tls=prefer` ведёт себя как `require` |
-| Запросы | `query`, `query_one`, `exec`, `prepare`, `query_prepared`, `exec_prepared`, `simple_query`, `batch` | Курсоры/портальная постраничная выборка, именованные prepared-handle объекты |
+| Запросы | `query`, `query_one`, `exec`, `prepare`, `query_prepared`, `exec_prepared`, `simple_query`, `batch`; per-connection prepared cache keyed by SQL; `clear_prepared` | Курсоры/портальная постраничная выборка, именованные prepared-handle объекты, automatic schema invalidation |
 | Параметры | `$1..$n`, `postgres.NULL`, bool/int/float/string, Lua table -> JSON/JSONB, bytes/bytea, `postgres.typed(...)` | SQL arrays как отдельный wire-тип (можно передавать через JSON/SQL) |
 | Результаты | map-строки, `as_arrays`, `columns` metadata, JSON/UUID/date/time/timestamp/bytea | Стриминг больших результатов chunk-by-chunk |
 | Транзакции | `begin/commit/rollback/savepoint/release_savepoint/rollback_to` | `transaction()` helper с автоматическим rollback |
@@ -541,11 +604,11 @@ db:exec("DELETE FROM sessions WHERE expires_at < now()", function(res)
 end)
 ```
 
-### `conn:prepare(sql)`
+### `conn:prepare(sql[, name?])`
 
-Подготавливает запрос и возвращает информацию о параметрах/колонках.
+Подготавливает запрос, сохраняет `tokio-postgres` `Statement` в per-connection cache и возвращает информацию о параметрах/колонках.
 
-**Parameters:** `sql` (`string`)
+**Parameters:** `sql` (`string`); optional `name` is accepted for backwards compatibility but ignored.
 
 **Returns:** `Task<table>` (`{ params = {...}, columns = {...} }`)
 
@@ -559,7 +622,7 @@ end)
 
 ### `conn:query_prepared(sql, params?)`
 
-Подготавливает и выполняет запрос (удобно для повторяющихся запросов в коде).
+Переиспользует cached prepared statement для этого соединения; если его нет, сначала prepare. Cache key — exact SQL string.
 
 **Returns:** `Task<rows>`
 
@@ -572,13 +635,25 @@ end)
 
 ### `conn:exec_prepared(sql, params?)`
 
-Подготавливает и выполняет команду.
+Переиспользует cached prepared statement для этого соединения; если его нет, сначала prepare. Cache key — exact SQL string.
 
 **Returns:** `Task<{ affected_rows = number }>`
 
 ```lua
 db:exec_prepared("UPDATE players SET name = $1 WHERE id = $2", { "NewName", 10 }, function(res)
     print(res.affected_rows)
+end)
+```
+
+Prepared cache is discarded when the connection closes. It is not automatically invalidated after DDL/schema changes, `DISCARD ALL`, `DEALLOCATE`, or external schema changes; call `db:clear_prepared()`, use a new connection, or use a fresh SQL key when required. Named prepared handles are not implemented.
+
+### `conn:clear_prepared()`
+
+Drops cached `Statement`s for this connection. The next `query_prepared` / `exec_prepared` / `prepare` re-prepares SQL on demand. Use after DDL/schema changes or explicit server-side `DEALLOCATE` / `DISCARD ALL`. Returns `true`.
+
+```lua
+db:batch("ALTER TABLE players ADD COLUMN age integer", function()
+    db:clear_prepared()
 end)
 ```
 
