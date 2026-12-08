@@ -174,7 +174,7 @@ db:query("SELECT * FROM users WHERE steamid64 = '" .. ply:SteamID64() .. "'")
 | Результаты | map-строки, `as_arrays`, `columns` metadata, JSON/UUID/date/time/timestamp/bytea | Стриминг больших результатов chunk-by-chunk |
 | Транзакции | `begin/commit/rollback/savepoint/release_savepoint/rollback_to` | `transaction()` helper с автоматическим rollback |
 | LISTEN/NOTIFY | `listen/unlisten/notify`, `poll_notifications()` (очередь, заполняется из connection loop) | Высокоуровневый callback/stream API поверх очереди |
-| Pool | `create_pool`, `pool:acquire/status/close` (deadpool-postgres) | Auto-capture NOTIFY loop для pooled connections (у `connect()` поддерживается) |
+| Pool | `create_pool`, `pool:acquire/status/close` (deadpool-postgres) | NOTIFY auto-capture для pooled connections не подключён; cancel token для TLS pool может быть ограничен |
 | Утилиты | `version`, `quote_ident/quote_literal`, `json_encode/json_decode`, `ping`, `close/is_closed/id`, `copy_in/copy_out` | server-side cancel token object |
 
 ## Lua API: глобальный модуль
@@ -847,7 +847,7 @@ db:exec("INSERT INTO events(kind, payload, meta) VALUES ($1, $2, $3)", {
 - **Секреты:** не хардкодьте пароль в аддоны. Храните строку подключения в `garrysmod/data/` или вне gamedir с ограниченными правами.
 - **SQL-инъекции:** всегда используйте параметры `$1..$n`.
 - **TLS:** поддерживается `tls = "require"` (rustls). Режим `prefer` сейчас ведёт себя как `require`.
-- **NOTIFY:** `listen/unlisten` подписывают соединение, `poll_notifications()` забирает уведомления из очереди (заполняется connection loop).
+- **NOTIFY:** у обычного `connect()` уведомления захватываются connection loop и доступны через `poll_notifications()`. Для соединений, полученных из pool, auto-capture не подключён.
 - **Платформы:** целевые платформы — win/linux x86/x64. Сборка проверялась на уровне `cargo check`/`cargo test --lib`; для релиза собирайте под каждый target на соответствующем toolchain/CI.
 
 ## Лицензия

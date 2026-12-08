@@ -169,7 +169,8 @@ unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
             "disable" | "off" | "false" | "0" => {
                 let (client, connection) = config.connect(tokio_postgres::NoTls).await.map_err(pg_err)?;
                 let cancel_token = Some(client.cancel_token());
-                let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()), cancel_token });
+                let cancel_connector = conn::CancelConnector::NoTls;
+                let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()), cancel_token, cancel_connector });
                 let h = state.clone();
                 tokio::spawn(async move {
                     let mut conn = connection;
@@ -195,9 +196,10 @@ unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
                 let client_cert = opts.get("client_cert").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let client_key = opts.get("client_key").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let tls = tokio_postgres_rustls::MakeRustlsConnect::new(make_rustls_config(root_cert.as_deref(), client_cert.as_deref(), client_key.as_deref())?);
+                let cancel_connector = conn::CancelConnector::Rustls(tls.clone());
                 let (client, connection) = config.connect(tls).await.map_err(pg_err)?;
                 let cancel_token = Some(client.cancel_token());
-                let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()), cancel_token });
+                let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()), cancel_token, cancel_connector });
                 let h = state.clone();
                 tokio::spawn(async move {
                     let mut conn = connection;

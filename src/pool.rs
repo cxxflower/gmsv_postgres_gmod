@@ -122,6 +122,7 @@ unsafe extern "C-unwind" fn pool_acquire(lua: gmod::lua::State) -> i32 {
             client: crate::conn::ClientKind::Pooled(client),
             notifications: std::sync::Mutex::new(Vec::new()),
             cancel_token,
+            cancel_connector: crate::conn::CancelConnector::NoTls,
         });
         let cid = crate::conn::insert_handle(state);
         Ok(Value::Conn(cid))
