@@ -14,6 +14,7 @@
 - [Установка](#установка)
 - [Сборка](#сборка)
 - [Модель работы](#модель-работы)
+- [Покрытие API](#покрытие-api)
 - [Lua API: глобальный модуль](#lua-api-глобальный-модуль)
 - [Lua API: Task](#lua-api-task)
 - [Lua API: Connection](#lua-api-connection)
@@ -160,6 +161,20 @@ db:query("SELECT * FROM users WHERE steamid64 = $1", { ply:SteamID64() })
 -- НЕПРАВИЛЬНО (SQL injection)
 db:query("SELECT * FROM users WHERE steamid64 = '" .. ply:SteamID64() .. "'")
 ```
+
+## Покрытие API
+
+| Область | Реализовано | Не реализовано / примечания |
+|---|---|---|
+| Загрузка модуля | `gmod13_open/close`, глобальная таблица `postgres`, auto-drain Think hook | — |
+| Async | Tokio runtime, `Task` (`poll/cancel/is_done/progress/id`), callback на main thread | Детальный стриминг прогресса операций (API есть, события пока не публикуются) |
+| Подключение | `connect(connstr, opts?)`, override host/port/user/password/dbname/app_name/timeout, `tls=require/disable` (rustls) | `tls=prefer` ведёт себя как `require`; клиентские сертификаты/mTLS не настроены |
+| Запросы | `query`, `query_one`, `exec`, `prepare`, `query_prepared`, `exec_prepared`, `simple_query`, `batch` | Курсоры/портальная постраничная выборка, именованные prepared-handle объекты |
+| Параметры | `$1..$n`, `postgres.NULL`, bool/int/float/string, Lua table -> JSON/JSONB, bytes/bytea | Явные типизированные параметры (`::type` wrapper), SQL arrays как отдельный тип |
+| Результаты | map-строки, `as_arrays`, `columns` metadata, JSON/UUID/date/time/timestamp/bytea | Стриминг больших результатов chunk-by-chunk |
+| Транзакции | `begin/commit/rollback` | SAVEPOINT API, `transaction()` helper с автоматическим rollback |
+| LISTEN/NOTIFY | `listen/unlisten`, `poll_notifications()` (очередь) | Автоматический захват уведомлений из connection loop (ограничение текущей интеграции) |
+| Утилиты | `version`, `quote_ident`, `quote_literal`, `ping`, `close/is_closed/id` | COPY IN/OUT, server-side cancel token object, pool (`deadpool-postgres`) |
 
 ## Lua API: глобальный модуль
 
