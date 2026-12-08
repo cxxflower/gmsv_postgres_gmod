@@ -139,17 +139,19 @@ unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
             .unwrap_or("disable")
             .to_ascii_lowercase();
 
-        let client = match tls_mode.as_str() {
+        let state: std::sync::Arc<conn::ConnState> = match tls_mode.as_str() {
             "disable" | "off" | "false" | "0" => {
                 let (client, connection) = config.connect(tokio_postgres::NoTls).await.map_err(pg_err)?;
+                let state = std::sync::Arc::new(conn::ConnState { client, notifications: std::sync::Mutex::new(Vec::new()) });
                 tokio::spawn(async move { let _ = connection.await; });
-                client
+                state
             }
             "require" | "on" | "true" | "1" | "prefer" => {
                 let tls = tokio_postgres_rustls::MakeRustlsConnect::new(make_rustls_config());
                 let (client, connection) = config.connect(tls).await.map_err(pg_err)?;
+                let state = std::sync::Arc::new(conn::ConnState { client, notifications: std::sync::Mutex::new(Vec::new()) });
                 tokio::spawn(async move { let _ = connection.await; });
-                client
+                state
             }
             other => {
                 return Err(crate::value::err_map("invalid_argument", Some("invalid"), format!("unsupported tls mode: {other} (use disable/require)")));
@@ -157,7 +159,7 @@ unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
         };
 
         ctx.check_cancelled()?;
-        let id = conn::insert(client);
+        let id = conn::insert_handle(state);
         Ok(Value::Conn(id))
     });
 

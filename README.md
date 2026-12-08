@@ -82,6 +82,8 @@ end)
 - `conn:exec_prepared(sql, params?) -> Task<{ affected_rows = n }>`
 - `conn:simple_query(sql) -> Task<messages>` (simple protocol, полезно для multi-statement)
 - `conn:batch(sql) -> Task<bool>` (multi-statement без параметров)
+- `conn:listen(channel)` / `conn:unlisten(channel?)` -> `Task<bool>`
+- `conn:poll_notifications()` -> `Array<{channel,payload,process_id}>` (очередь уведомлений; в текущей сборке очередь не заполняется автоматически из-за ограничения драйвера connection-loop)
 - `conn:begin()` / `conn:commit()` / `conn:rollback()` -> `Task<bool>`
 
 `params` — массив Lua-таблица: `{ 123, "text", true, postgres.NULL }` (плейсхолдеры `$1`, `$2`, ...).
