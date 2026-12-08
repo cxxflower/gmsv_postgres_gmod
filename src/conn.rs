@@ -25,6 +25,7 @@ impl ClientKind {
 pub struct ConnState {
     pub client: ClientKind,
     pub notifications: Mutex<Vec<Value>>,
+    pub cancel_token: Option<tokio_postgres::CancelToken>,
 }
 
 pub type ConnHandle = Arc<ConnState>;
@@ -55,7 +56,8 @@ pub fn insert_state(state: ConnState) -> u64 {
 }
 
 pub fn insert(client: Client) -> u64 {
-    insert_state(ConnState { client: ClientKind::Direct(client), notifications: Mutex::new(Vec::new()) })
+    let cancel_token = Some(client.cancel_token());
+    insert_state(ConnState { client: ClientKind::Direct(client), notifications: Mutex::new(Vec::new()), cancel_token })
 }
 
 pub fn get(id: u64) -> Option<ConnHandle> {
@@ -180,6 +182,8 @@ unsafe fn register_conn_methods(lua: gmod::lua::State) {
     push_method(lua, c"rollback_to", conn_rollback_to);
     push_method(lua, c"copy_out", conn_copy_out);
     push_method(lua, c"copy_in", conn_copy_in);
+    push_method(lua, c"cancel_request", conn_cancel_request);
+    push_method(lua, c"backend_pid", conn_backend_pid);
 }
 
 unsafe fn push_task_async<F, Fut>(lua: gmod::lua::State, job: F) -> i32
@@ -636,6 +640,29 @@ unsafe extern "C-unwind" fn conn_copy_out(lua: gmod::lua::State) -> i32 {
             Ok(s) => Ok(Value::String(s)),
             Err(_) => Ok(Value::Blob(out)),
         }
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_backend_pid(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let client = state.client.client();
+        let row = client.query_one("SELECT pg_backend_pid()::int8 AS pid", &[]).await.map_err(pg_err)?;
+        let pid: i64 = row.try_get("pid").map_err(pg_err)?;
+        Ok(Value::Integer(pid))
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn conn_cancel_request(lua: gmod::lua::State) -> i32 {
+    let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let token = state.cancel_token.clone().ok_or_else(|| lua_err("cancel token not available"))?;
+        token.cancel_query(tokio_postgres::NoTls).await.map_err(pg_err)?;
+        Ok(Value::Bool(true))
     })
 }
 

@@ -174,7 +174,7 @@ db:query("SELECT * FROM users WHERE steamid64 = '" .. ply:SteamID64() .. "'")
 | Результаты | map-строки, `as_arrays`, `columns` metadata, JSON/UUID/date/time/timestamp/bytea | Стриминг больших результатов chunk-by-chunk |
 | Транзакции | `begin/commit/rollback/savepoint/release_savepoint/rollback_to` | `transaction()` helper с автоматическим rollback |
 | LISTEN/NOTIFY | `listen/unlisten/notify`, `poll_notifications()` (очередь, заполняется из connection loop) | Высокоуровневый callback/stream API поверх очереди |
-| Pool | `create_pool`, `pool:acquire/status/close` (deadpool-postgres) | Автопрогрев/healthcheck hooks |
+| Pool | `create_pool`, `pool:acquire/status/close` (deadpool-postgres) | Auto-capture NOTIFY loop для pooled connections (у `connect()` поддерживается) |
 | Утилиты | `version`, `quote_ident/quote_literal`, `json_encode/json_decode`, `ping`, `close/is_closed/id`, `copy_in/copy_out` | server-side cancel token object |
 
 ## Lua API: глобальный модуль
