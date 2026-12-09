@@ -59,8 +59,8 @@ unsafe fn gmod13_open(lua: gmod::lua::State) -> i32 {
 
 #[gmod::gmod13_close]
 unsafe fn gmod13_close(lua: gmod::lua::State) -> i32 {
-    let pending = runtime::drain_pending_callbacks_for_shutdown();
     runtime::shutdown();
+    let pending = runtime::drain_pending_callbacks_for_shutdown();
     for cb_ref in pending {
         lua.dereference(cb_ref);
     }

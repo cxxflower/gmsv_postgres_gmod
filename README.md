@@ -619,6 +619,7 @@ end)
 - `stmt:exec(params?, callback?)` / `stmt:exec(callback?)`
 - `stmt:close(callback?)`
 - `stmt:is_closed()`
+- `stmt:info()` — `params`, `columns`, `param_details`, `column_details`; details include `type`, `type_oid`, `type_schema`, and (for result columns) `table_oid`, `column_id`, `type_modifier`.
 
 `params` are ordered `$1..$n` values. `query` returns `Task<rows>`; `exec` returns `Task<{ affected_rows = number }>`; `close` returns `Task<boolean>`. Calling `query` or `exec` on a closed handle returns an error. `close` on an already-closed handle returns `true`. Server-side prepared execution uses PostgreSQL `EXECUTE`; closing uses `DEALLOCATE`.
 

@@ -42,15 +42,14 @@ Short checklist of what is **not implemented / verified yet**. Current async hel
   - [ ] no guarantee that cancel reaches the server before a query completes
   - [ ] no automatic rollback for side effects already committed / non-query tasks
   - `conn:cancel_request()` also exists separately
-- [ ] **Shutdown rework.**
-  - `shutdown()` only sets a flag
-  - no Tokio runtime shutdown
-  - no worker join
-  - no completion draining
-  - no pending-result cleanup
-  - no Lua registry-reference release
+- [x] **Shutdown rework.**
+  - `shutdown()` marks pending tasks cancelled and sends in-flight cancels
+  - Tokio runtime `shutdown_timeout` (5s) and worker joining
+  - completion draining, progress/result cleanup, and pending-result cleanup
+  - pending callback references are collected and Lua registry references are dereferenced by `gmod13_close`
+  - in-flight jobs that outlive the shutdown timeout are dropped by Tokio; no new tasks are spawned after shutdown
 - [ ] **Progress events.** `task:progress()` exists, but detailed progress is not emitted.
-- [ ] **Result metadata.** `prepare` returns parameter type names and result column names; full result-column type metadata is only available through `query(..., { columns = true })`.
+- [ ] **Result metadata.** `query(..., { columns = true })` returns `name`, `type`, `type_oid`, `type_schema`, `table_oid`, `column_id`, `type_modifier` when at least one row is returned. `PreparedStatement::info()` exposes `Statement::params`, `Statement::columns`, `Column::name`, `Column::type`, `Column::table_oid`, `Column::column_id`, `Column::type_modifier`, plus type schema/oid details. Still not exposed: metadata for `query(..., { columns = true })` when zero rows are returned, nullability, and always-on result metadata.
 - [ ] **Sled / SQLite backend**, if needed. It is separate from this PostgreSQL module.
 
 ## `gmsv_libgit2_gmod`

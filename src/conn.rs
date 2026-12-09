@@ -66,6 +66,12 @@ fn unregister_task_cancel(task_id: u64) {
     }
 }
 
+pub fn clear_task_cancels() {
+    if let Ok(mut cancels) = task_cancels().lock() {
+        cancels.clear();
+    }
+}
+
 pub fn cancel_task_query(task_id: u64) {
     let registration = match task_cancels().lock() {
         Ok(cancels) => cancels.get(&task_id).cloned(),
@@ -234,11 +240,12 @@ unsafe fn ensure_prepared_metatable(lua: gmod::lua::State) {
     lua.push_function(prepared_tostring);
     lua.set_field(-2, gmod::lua_string!("__tostring"));
 
-    lua.create_table(0, 4);
+    lua.create_table(0, 5);
     push_method(lua, c"query", prepared_query);
     push_method(lua, c"exec", prepared_exec);
     push_method(lua, c"close", prepared_close);
     push_method(lua, c"is_closed", prepared_is_closed);
+    push_method(lua, c"info", prepared_info);
     lua.set_field(-2, gmod::lua_string!("__index"));
 
     lua.set_field(gmod::lua::LUA_REGISTRYINDEX, gmod::lua_string!("gmsv_postgres.PreparedStatement"));
@@ -346,6 +353,45 @@ fn statement_name(stmt: &tokio_postgres::Statement) -> Option<String> {
     let rest = &debug[start..];
     let end = rest.find('"')?;
     Some(rest[..end].to_string())
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn prepared_info(lua: gmod::lua::State) -> i32 {
+    let p = match get_prepared(lua, 1) { Ok(p) => p, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let stmt = &(*p).stmt;
+
+    let params = stmt.params().iter().map(|t| Value::String(t.name().to_string())).collect::<Vec<_>>();
+    let columns = stmt.columns().iter().map(|c| Value::String(c.name().to_string())).collect::<Vec<_>>();
+
+    let param_details = stmt.params().iter().map(|t| {
+        let mut m = BTreeMap::new();
+        m.insert("name".into(), Value::String(t.name().to_string()));
+        m.insert("type".into(), Value::String(t.name().to_string()));
+        m.insert("type_oid".into(), Value::Integer(t.oid() as i64));
+        m.insert("type_schema".into(), Value::String(t.schema().to_string()));
+        Value::Map(m)
+    }).collect::<Vec<_>>();
+
+    let column_details = stmt.columns().iter().map(|c| {
+        let ty = c.type_();
+        let mut m = BTreeMap::new();
+        m.insert("name".into(), Value::String(c.name().to_string()));
+        m.insert("type".into(), Value::String(ty.name().to_string()));
+        m.insert("type_oid".into(), Value::Integer(ty.oid() as i64));
+        m.insert("type_schema".into(), Value::String(ty.schema().to_string()));
+        m.insert("table_oid".into(), match c.table_oid() { Some(v) => Value::Integer(v as i64), None => Value::Nil });
+        m.insert("column_id".into(), match c.column_id() { Some(v) => Value::Integer(v as i64), None => Value::Nil });
+        m.insert("type_modifier".into(), Value::Integer(c.type_modifier() as i64));
+        Value::Map(m)
+    }).collect::<Vec<_>>();
+
+    let mut m = BTreeMap::new();
+    m.insert("params".into(), Value::Array(params));
+    m.insert("columns".into(), Value::Array(columns));
+    m.insert("param_details".into(), Value::Array(param_details));
+    m.insert("column_details".into(), Value::Array(column_details));
+    Value::Map(m).push(lua);
+    1
 }
 
 #[gmod::lua_function]
@@ -585,9 +631,15 @@ fn columns_value(rows: &[Row]) -> Value {
         return Value::Array(Vec::new());
     }
     Value::Array(rows[0].columns().iter().map(|c| {
+        let ty = c.type_();
         let mut m = BTreeMap::new();
         m.insert("name".into(), Value::String(c.name().to_string()));
-        m.insert("type".into(), Value::String(c.type_().name().to_string()));
+        m.insert("type".into(), Value::String(ty.name().to_string()));
+        m.insert("type_oid".into(), Value::Integer(ty.oid() as i64));
+        m.insert("type_schema".into(), Value::String(ty.schema().to_string()));
+        m.insert("table_oid".into(), match c.table_oid() { Some(v) => Value::Integer(v as i64), None => Value::Nil });
+        m.insert("column_id".into(), match c.column_id() { Some(v) => Value::Integer(v as i64), None => Value::Nil });
+        m.insert("type_modifier".into(), Value::Integer(c.type_modifier() as i64));
         Value::Map(m)
     }).collect())
 }

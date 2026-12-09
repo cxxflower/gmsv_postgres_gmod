@@ -51,7 +51,7 @@ impl TaskContext {
 
 struct RuntimeInner {
     next_id: AtomicU64,
-    tokio: tokio::runtime::Runtime,
+    tokio: Mutex<Option<tokio::runtime::Runtime>>,
     states: Mutex<BTreeMap<u64, TaskState>>,
     completions: Mutex<Vec<(u64, Result<Value, Value>)>>,
     shutdown: AtomicBool,
@@ -70,7 +70,7 @@ fn inner() -> Arc<RuntimeInner> {
                 .expect("build tokio runtime");
             Arc::new(RuntimeInner {
                 next_id: AtomicU64::new(1),
-                tokio,
+                tokio: Mutex::new(Some(tokio)),
                 states: Mutex::new(BTreeMap::new()),
                 completions: Mutex::new(Vec::new()),
                 shutdown: AtomicBool::new(false),
@@ -98,14 +98,17 @@ where
     );
 
     let rt2 = rt.clone();
-    rt.tokio.spawn(async move {
+    let future = async move {
         let ctx = TaskContext {
             cancelled: cancel,
             task_id: id,
         };
         let res = job(ctx).await;
         rt2.completions.lock().unwrap().push((id, res));
-    });
+    };
+    if let Some(tokio) = rt.tokio.lock().unwrap().as_ref() {
+        tokio.spawn(future);
+    }
     id
 }
 
@@ -196,18 +199,41 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     let rt = inner();
-    rt.tokio.spawn(fut);
+    if let Some(tokio) = rt.tokio.lock().unwrap().as_ref() {
+        tokio.spawn(fut);
+    }
 }
 
 pub fn shutdown() {
     let Some(rt) = RUNTIME.get() else { return; };
     rt.shutdown.store(true, Ordering::Relaxed);
-    if let Ok(mut completions) = rt.completions.lock() {
-        completions.clear();
-    }
+
+    let mut pending_ids = Vec::new();
     if let Ok(mut states) = rt.states.lock() {
-        states.clear();
+        for (id, state) in states.iter_mut() {
+            if matches!(state.status, TaskStatus::Pending) {
+                state.cancel.store(true, Ordering::Relaxed);
+                state.status = TaskStatus::Cancelled;
+                pending_ids.push(*id);
+            }
+        }
     }
+
+    for id in pending_ids {
+        crate::conn::cancel_task_query(id);
+    }
+
+    let tokio = match rt.tokio.lock() {
+        Ok(mut slot) => slot.take(),
+        Err(_) => None,
+    };
+    if let Some(tokio) = tokio {
+        tokio.shutdown_timeout(std::time::Duration::from_secs(5));
+    }
+    crate::conn::clear_task_cancels();
+
+    // Results, progress, completions, and Lua callback refs are handed to
+    // `drain_pending_callbacks_for_shutdown()` by the caller.
 }
 
 pub fn drain_pending_callbacks_for_shutdown() -> Vec<i32> {
