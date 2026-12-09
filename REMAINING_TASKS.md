@@ -32,7 +32,7 @@ Short checklist of what is **not implemented / verified yet**. Current async hel
   - server-side named `PREPARE` / `EXECUTE` / `DEALLOCATE`
   - currently optional `name` passed to `prepare` is ignored
   - cache currently keys exact SQL per connection
-- [ ] **Nested transactions.** `postgres.transaction` has no `SAVEPOINT` helper. Nested calls would otherwise not provide independent rollback.
+- [x] **Nested transactions.** Nested `postgres.transaction` calls use `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, with inner rollback independent from the outer transaction.
 - [ ] **Cancellation rework.**
   - `task:cancel()` only cooperatively changes task status; it does not cancel in-flight work
   - `task:cancel()` does not automatically call `conn:cancel_request()`

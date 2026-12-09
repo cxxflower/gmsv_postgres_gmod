@@ -146,7 +146,7 @@ postgres.async(function()
 end)
 ```
 
-Transactions no longer need nested callbacks. `postgres.transaction` (inside `postgres.async`) runs `BEGIN` / `COMMIT`, and runs `ROLLBACK` when `fn` throws, returns `nil, err`, or `COMMIT` fails. Inside `fn`, check `nil, err` from `postgres.await`, then throw or return `nil, err`; an async `(nil, err)` that is not checked cannot automatically trigger rollback.
+Transactions no longer need nested callbacks. `postgres.transaction` (inside `postgres.async`) runs `BEGIN` / `COMMIT`, and runs `ROLLBACK` when `fn` throws, returns `nil, err`, or `COMMIT` fails. Inside `fn`, check `nil, err` from `postgres.await`, then throw or return `nil, err`; an async `(nil, err)` that is not checked cannot automatically trigger rollback. Nested `postgres.transaction` calls use `SAVEPOINT` / `RELEASE SAVEPOINT`, with `ROLLBACK TO SAVEPOINT` + `RELEASE SAVEPOINT` on inner failure.
 
 ```lua
 postgres.async(function()
@@ -227,7 +227,7 @@ db:query("SELECT * FROM users WHERE steamid64 = '" .. ply:SteamID64() .. "'")
 | Запросы | `query`, `query_one`, `exec`, `prepare`, `query_prepared`, `exec_prepared`, `simple_query`, `batch`; per-connection prepared cache keyed by SQL; `clear_prepared` | Курсоры/портальная постраничная выборка, именованные prepared-handle объекты, automatic schema invalidation |
 | Параметры | `$1..$n`, `postgres.NULL`, bool/int/float/string, Lua table -> JSON/JSONB, bytes/bytea, `postgres.typed(...)` | SQL arrays как отдельный wire-тип (можно передавать через JSON/SQL) |
 | Результаты | map-строки, `as_arrays`, `columns` metadata, JSON/UUID/date/time/timestamp/bytea | Стриминг больших результатов chunk-by-chunk |
-| Транзакции | `begin/commit/rollback/savepoint/release_savepoint/rollback_to`; `postgres.transaction` helper с автоматическим rollback | Nested transactions через `SAVEPOINT` helper |
+| Транзакции | `begin/commit/rollback/savepoint/release_savepoint/rollback_to`; `postgres.transaction` helper с автоматическим rollback; nested transactions через `SAVEPOINT` helper | — |
 | LISTEN/NOTIFY | `listen/unlisten/notify`, `poll_notifications()` (очередь, заполняется из connection loop) | Высокоуровневый callback/stream API поверх очереди |
 | Pool | `create_pool`, `pool:acquire/status/close` (собственный пул, reuse соединений) | Автопрогрев/healthcheck hooks |
 | Утилиты | `version`, `quote_ident/quote_literal`, `json_encode/json_decode`, `ping`, `close/is_closed/id`, `copy_in/copy_out` | server-side cancel token object |
