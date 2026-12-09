@@ -58,8 +58,12 @@ unsafe fn gmod13_open(lua: gmod::lua::State) -> i32 {
 }
 
 #[gmod::gmod13_close]
-unsafe fn gmod13_close(_lua: gmod::lua::State) -> i32 {
+unsafe fn gmod13_close(lua: gmod::lua::State) -> i32 {
+    let pending = runtime::drain_pending_callbacks_for_shutdown();
     runtime::shutdown();
+    for cb_ref in pending {
+        lua.dereference(cb_ref);
+    }
     0
 }
 
@@ -178,7 +182,14 @@ unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
                 let (client, connection) = config.connect(tokio_postgres::NoTls).await.map_err(pg_err)?;
                 let cancel_token = Some(client.cancel_token());
                 let cancel_connector = conn::CancelConnector::NoTls;
-                let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()), cancel_token, cancel_connector, pool_id: std::sync::Mutex::new(None), prepared: std::sync::Mutex::new(std::collections::BTreeMap::new()) });
+                let state = std::sync::Arc::new(conn::ConnState {
+                    client: conn::ClientKind::Direct(client),
+                    notifications: std::sync::Mutex::new(Vec::new()),
+                    cancel_token,
+                    cancel_connector,
+                    pool_id: std::sync::Mutex::new(None),
+                    prepared: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                });
                 let h = state.clone();
                 tokio::spawn(async move {
                     let mut conn = connection;
@@ -207,7 +218,14 @@ unsafe extern "C-unwind" fn l_connect(lua: gmod::lua::State) -> i32 {
                 let cancel_connector = conn::CancelConnector::Rustls(tls.clone());
                 let (client, connection) = config.connect(tls).await.map_err(pg_err)?;
                 let cancel_token = Some(client.cancel_token());
-                let state = std::sync::Arc::new(conn::ConnState { client: conn::ClientKind::Direct(client), notifications: std::sync::Mutex::new(Vec::new()), cancel_token, cancel_connector, pool_id: std::sync::Mutex::new(None), prepared: std::sync::Mutex::new(std::collections::BTreeMap::new()) });
+                let state = std::sync::Arc::new(conn::ConnState {
+                    client: conn::ClientKind::Direct(client),
+                    notifications: std::sync::Mutex::new(Vec::new()),
+                    cancel_token,
+                    cancel_connector,
+                    pool_id: std::sync::Mutex::new(None),
+                    prepared: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                });
                 let h = state.clone();
                 tokio::spawn(async move {
                     let mut conn = connection;

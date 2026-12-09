@@ -64,7 +64,14 @@ pub fn insert_state(state: ConnState) -> u64 {
 
 pub fn insert(client: Client) -> u64 {
     let cancel_token = Some(client.cancel_token());
-    insert_state(ConnState { client: ClientKind::Direct(client), notifications: Mutex::new(Vec::new()), cancel_token, cancel_connector: CancelConnector::NoTls, pool_id: Mutex::new(None), prepared: Mutex::new(BTreeMap::new()) })
+    insert_state(ConnState {
+        client: ClientKind::Direct(client),
+        notifications: Mutex::new(Vec::new()),
+        cancel_token,
+        cancel_connector: CancelConnector::NoTls,
+        pool_id: Mutex::new(None),
+        prepared: Mutex::new(BTreeMap::new()),
+    })
 }
 
 pub fn get(id: u64) -> Option<ConnHandle> {
@@ -76,14 +83,37 @@ pub fn remove(id: u64) {
     if let Some(state) = removed {
         let pool_id = state.pool_id.lock().unwrap().take();
         if let Some(pool_id) = pool_id {
-            // Return to pool only if still healthy.
-            if !state.client.client().is_closed() {
-                crate::pool::release_idle(pool_id, state);
-                return;
-            }
-            crate::pool::release_permit_only(pool_id);
+            crate::runtime::spawn(async move {
+                let can_reuse = prepare_for_reuse(&state).await.is_ok();
+                if can_reuse {
+                    crate::pool::release_idle(pool_id, state);
+                } else {
+                    crate::pool::release_permit_only(pool_id);
+                }
+            });
         }
     }
+}
+
+pub async fn prepare_for_reuse(state: &ConnState) -> GResult<()> {
+    if state.client.client().is_closed() {
+        return Err(lua_err("connection is closed"));
+    }
+    // Best-effort rollback for aborted/leftover transaction, then full session reset.
+    let _ = state.client.client().batch_execute("ROLLBACK").await;
+    state
+        .client
+        .client()
+        .batch_execute("DISCARD ALL")
+        .await
+        .map_err(pg_err)?;
+    if let Ok(mut prepared) = state.prepared.lock() {
+        prepared.clear();
+    }
+    if let Ok(mut notifications) = state.notifications.lock() {
+        notifications.clear();
+    }
+    Ok(())
 }
 
 pub fn with_client<T, F>(id: u64, f: F) -> GResult<T>

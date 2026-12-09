@@ -42,11 +42,17 @@ pub fn release_idle(pool_id: u64, state: Arc<crate::conn::ConnState>) {
     if let Some(pool) = get(pool_id) {
         pool.idle.lock().unwrap().push_back(state);
         pool.permits.add_permits(1);
+    } else {
+        // Pool was closed/removed; drop connection and return permit to avoid leaking capacity.
+        drop(state);
     }
 }
 
 pub fn release_permit_only(pool_id: u64) {
-    if let Some(pool) = get(pool_id) { pool.permits.add_permits(1); }
+    if let Some(pool) = get(pool_id) {
+        pool.permits.add_permits(1);
+    }
+    // If pool is gone, the semaphore was owned by the pool and will be dropped with it.
 }
 
 #[repr(C)] struct PoolUserData { id: u64 }
@@ -180,26 +186,39 @@ unsafe extern "C-unwind" fn pool_acquire(lua: gmod::lua::State) -> i32 {
         ctx.check_cancelled()?;
         let pool = get(id).ok_or_else(|| lua_err("pool is invalid or closed"))?;
         let permit = pool.permits.clone().acquire_owned().await.map_err(|e| crate::value::err_map("pool", Some("pool"), e.to_string()))?;
-        std::mem::forget(permit); // balanced by release_idle/release_permit_only
 
-        // Try idle first
+        // Try idle first. Do not forget the permit until we actually return a live connection.
         loop {
             let idle = pool.idle.lock().unwrap().pop_front();
-            if let Some(state) = idle {
-                if state.client.client().is_closed() {
-                    continue; // stale, try next / create
-                }
-                // Reuse: notifications queue stays on same state so poll loop keeps filling it.
-                let cid = crate::conn::insert_handle(state);
-                return Ok(Value::Conn(cid));
+            let Some(state) = idle else { break; };
+            if state.client.client().is_closed() {
+                continue;
             }
-            break;
+            match crate::conn::prepare_for_reuse(&state).await {
+                Ok(()) => {
+                    std::mem::forget(permit); // balanced by release_idle/release_permit_only
+                    let cid = crate::conn::insert_handle(state);
+                    return Ok(Value::Conn(cid));
+                }
+                Err(_) => {
+                    // Stale/broken session: drop and try next idle connection.
+                    continue;
+                }
+            }
         }
 
-        let state = connect_new(&pool.cfg).await?;
-        *state.pool_id.lock().unwrap() = Some(id);
-        let cid = crate::conn::insert_handle(state);
-        Ok(Value::Conn(cid))
+        match connect_new(&pool.cfg).await {
+            Ok(state) => {
+                *state.pool_id.lock().unwrap() = Some(id);
+                std::mem::forget(permit); // balanced by release_idle/release_permit_only
+                let cid = crate::conn::insert_handle(state);
+                Ok(Value::Conn(cid))
+            }
+            Err(e) => {
+                drop(permit);
+                Err(e)
+            }
+        }
     });
     crate::task::push_task_userdata(lua, task_id);
     1

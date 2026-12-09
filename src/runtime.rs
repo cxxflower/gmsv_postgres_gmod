@@ -190,10 +190,39 @@ pub fn remove_task(id: u64) -> Option<i32> {
     rt.states.lock().unwrap().remove(&id).and_then(|s| s.callback)
 }
 
+pub fn spawn<Fut>(fut: Fut)
+where
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let rt = inner();
+    rt.tokio.spawn(fut);
+}
+
 pub fn shutdown() {
-    if let Some(rt) = RUNTIME.get() {
-        rt.shutdown.store(true, Ordering::Relaxed);
+    let Some(rt) = RUNTIME.get() else { return; };
+    rt.shutdown.store(true, Ordering::Relaxed);
+    if let Ok(mut completions) = rt.completions.lock() {
+        completions.clear();
     }
+    if let Ok(mut states) = rt.states.lock() {
+        states.clear();
+    }
+}
+
+pub fn drain_pending_callbacks_for_shutdown() -> Vec<i32> {
+    let Some(rt) = RUNTIME.get() else { return Vec::new(); };
+    let mut refs = Vec::new();
+    if let Ok(mut completions) = rt.completions.lock() {
+        completions.clear();
+    }
+    if let Ok(mut states) = rt.states.lock() {
+        for (_, state) in std::mem::take(&mut *states) {
+            if let Some(cb) = state.callback {
+                refs.push(cb);
+            }
+        }
+    }
+    refs
 }
 
 #[cfg(test)]
