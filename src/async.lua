@@ -4,7 +4,7 @@ local function pack(...)
     return { n = select("#", ...), ... }
 end
 
-local transaction_depths = setmetatable({}, { __mode = "k" })
+local transaction_depths = {}
 local savepoint_id = 0
 
 local function next_savepoint_name()
