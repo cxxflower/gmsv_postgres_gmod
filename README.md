@@ -224,7 +224,7 @@ db:query("SELECT * FROM users WHERE steamid64 = '" .. ply:SteamID64() .. "'")
 | Загрузка модуля | `gmod13_open/close`, глобальная таблица `postgres`, auto-drain Think hook | — |
 | Async | Tokio runtime, `Task` (`poll/cancel/is_done/progress/id`), callback на main thread | Детальный стриминг прогресса операций (API есть, события пока не публикуются) |
 | Подключение | `connect(connstr, opts?)`, override host/port/user/password/dbname/`application_name`/`connect_timeout`, `tls=require/disable` (rustls), `root_cert`, `client_cert/client_key` | `tls=prefer` ведёт себя как `require` |
-| Запросы | `query`, `query_one`, `exec`, `prepare`, `query_prepared`, `exec_prepared`, `simple_query`, `batch`; per-connection prepared cache keyed by SQL; `clear_prepared` | Курсоры/портальная постраничная выборка, именованные prepared-handle объекты, automatic schema invalidation |
+| Запросы | `query`, `query_one`, `exec`, `prepare`, `query_prepared`, `exec_prepared`, `simple_query`, `batch`; persistent `PreparedStatement`; per-connection prepared cache keyed by SQL; `clear_prepared` | Курсоры/портальная постраничная выборка, automatic schema invalidation |
 | Параметры | `$1..$n`, `postgres.NULL`, bool/int/float/string, Lua table -> JSON/JSONB, bytes/bytea, `postgres.typed(...)` | SQL arrays как отдельный wire-тип (можно передавать через JSON/SQL) |
 | Результаты | map-строки, `as_arrays`, `columns` metadata, JSON/UUID/date/time/timestamp/bytea | Стриминг больших результатов chunk-by-chunk |
 | Транзакции | `begin/commit/rollback/savepoint/release_savepoint/rollback_to`; `postgres.transaction` helper с автоматическим rollback; nested transactions через `SAVEPOINT` helper | — |
@@ -596,21 +596,31 @@ db:exec("DELETE FROM sessions WHERE expires_at < now()", function(res)
 end)
 ```
 
-### `conn:prepare(sql[, name?])`
+### `conn:prepare(sql)`
 
-Подготавливает запрос, сохраняет `tokio-postgres` `Statement` в per-connection cache и возвращает информацию о параметрах/колонках.
+Creates a persistent named `PreparedStatement`. SQL uses `$1`, `$2`, ... placeholders. The connection caches the `tokio-postgres` `Statement`, and `stmt:close()` removes that cache entry and explicitly runs server-side `DEALLOCATE`.
 
-**Parameters:** `sql` (`string`); optional `name` is accepted for backwards compatibility but ignored.
+**Parameters:** `sql` (`string`)
 
-**Returns:** `Task<table>` (`{ params = {...}, columns = {...} }`)
+**Returns:** `Task<PreparedStatement>`
 
 ```lua
-db:prepare("SELECT id, name FROM players WHERE id = $1", function(info, err)
+db:prepare("SELECT id, name FROM players WHERE id = $1", function(stmt, err)
     if err then print(err.message) return end
-    PrintTable(info.params)
-    PrintTable(info.columns)
+
+    stmt:query({ 10 }, function(rows, err) ... end)
+    stmt:exec({ 10 }, function(res, err) ... end) -- only if the prepared SQL accepts execution
+    stmt:close(function() end)
 end)
 ```
+
+`PreparedStatement` methods:
+- `stmt:query(params?, callback?)` / `stmt:query(callback?)`
+- `stmt:exec(params?, callback?)` / `stmt:exec(callback?)`
+- `stmt:close(callback?)`
+- `stmt:is_closed()`
+
+`params` are ordered `$1..$n` values. `query` returns `Task<rows>`; `exec` returns `Task<{ affected_rows = number }>`; `close` returns `Task<boolean>`. Calling `query` or `exec` on a closed handle returns an error. `close` on an already-closed handle returns `true`. Server-side prepared execution uses PostgreSQL `EXECUTE`; closing uses `DEALLOCATE`.
 
 ### `conn:query_prepared(sql, params?)`
 
@@ -639,7 +649,7 @@ end)
 
 Prepared cache is discarded when the connection closes. General DDL/schema changes, `DISCARD ALL`, `DEALLOCATE`, and external schema changes are not proactively invalidated; call `db:clear_prepared()`, use a new connection, or use a fresh SQL key when required.
 
-One safe recovery case is automatic: if `query_prepared` / `exec_prepared` fails with PostgreSQL `SQLSTATE 26000 invalid_sql_statement_name`, the cached `Statement` is removed, SQL is prepared again, and execution is retried **once**. PostgreSQL rejects execution before running the query when the prepared statement name does not exist. `prepare` itself returns cached metadata without checking the server unless `clear_prepared()` is called. Named prepared handles are not implemented.
+One safe recovery case is automatic: if `query_prepared` / `exec_prepared` fails with PostgreSQL `SQLSTATE 26000 invalid_sql_statement_name`, the cached `Statement` is removed, SQL is prepared again, and execution is retried **once**. PostgreSQL rejects execution before running the query when the prepared statement name does not exist. `prepare` returns a persistent `PreparedStatement` backed by the per-connection cache; server checks happen when the statement is created or executed.
 
 ### `conn:clear_prepared()`
 

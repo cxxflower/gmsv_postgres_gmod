@@ -26,12 +26,11 @@ Short checklist of what is **not implemented / verified yet**. Current async hel
   - reconnect / reset
   - failed-transaction invalidation
   - stale cached metadata returned by `prepare`; `db:clear_prepared()` is currently manual
-- [ ] **Named `PreparedStatement`.**
+- [x] **Named `PreparedStatement`.**
   - persistent Lua handle
   - `stmt:query`, `stmt:exec`, `stmt:close`
   - server-side named `PREPARE` / `EXECUTE` / `DEALLOCATE`
-  - currently optional `name` passed to `prepare` is ignored
-  - cache currently keys exact SQL per connection
+  - cache keys exact SQL per connection
 - [x] **Nested transactions.** Nested `postgres.transaction` calls use `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, with inner rollback independent from the outer transaction.
 - [ ] **Cancellation rework.**
   - `task:cancel()` only cooperatively changes task status; it does not cancel in-flight work

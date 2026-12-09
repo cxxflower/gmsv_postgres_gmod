@@ -170,6 +170,59 @@ pub unsafe fn push_conn_userdata(lua: gmod::lua::State, id: u64) {
     lua.set_metatable(-2);
 }
 
+#[repr(C)]
+struct PreparedUserData {
+    conn_id: u64,
+    sql: String,
+    stmt: tokio_postgres::Statement,
+    closed: bool,
+}
+
+unsafe fn ensure_prepared_metatable(lua: gmod::lua::State) {
+    lua.get_field(gmod::lua::LUA_REGISTRYINDEX, gmod::lua_string!("gmsv_postgres.PreparedStatement"));
+    if lua.is_table(-1) {
+        lua.pop();
+        return;
+    }
+    lua.pop();
+    lua.create_table(0, 4);
+
+    lua.push_function(prepared_tostring);
+    lua.set_field(-2, gmod::lua_string!("__tostring"));
+
+    lua.create_table(0, 4);
+    push_method(lua, c"query", prepared_query);
+    push_method(lua, c"exec", prepared_exec);
+    push_method(lua, c"close", prepared_close);
+    push_method(lua, c"is_closed", prepared_is_closed);
+    lua.set_field(-2, gmod::lua_string!("__index"));
+
+    lua.set_field(gmod::lua::LUA_REGISTRYINDEX, gmod::lua_string!("gmsv_postgres.PreparedStatement"));
+}
+
+pub unsafe fn push_prepared_userdata(lua: gmod::lua::State, value: crate::value::PreparedStatementValue) {
+    ensure_prepared_metatable(lua);
+    let _ptr = lua.new_userdata(
+        PreparedUserData {
+            conn_id: value.conn_id,
+            sql: value.sql,
+            stmt: value.stmt,
+            closed: false,
+        },
+        None,
+    );
+    lua.get_field(gmod::lua::LUA_REGISTRYINDEX, gmod::lua_string!("gmsv_postgres.PreparedStatement"));
+    lua.set_metatable(-2);
+}
+
+unsafe fn get_prepared(lua: gmod::lua::State, index: i32) -> Result<*mut PreparedUserData, Value> {
+    let ptr = lua.to_userdata(index) as *mut PreparedUserData;
+    if ptr.is_null() {
+        return Err(lua_err("expected PreparedStatement userdata"));
+    }
+    Ok(ptr)
+}
+
 unsafe fn get_conn_id(lua: gmod::lua::State, index: i32) -> Result<u64, Value> {
     let ptr = lua.to_userdata(index) as *mut ConnUserData;
     if ptr.is_null() {
@@ -200,9 +253,124 @@ unsafe extern "C-unwind" fn conn_tostring(lua: gmod::lua::State) -> i32 {
     }
 }
 
+unsafe fn read_optional_params(lua: gmod::lua::State, index: i32) -> Result<Vec<Param>, Value> {
+    if lua.is_function(index) {
+        return Ok(Vec::new());
+    }
+    crate::util::read_params(lua, index)
+}
+
 unsafe fn push_method(lua: gmod::lua::State, name: &std::ffi::CStr, f: gmod::lua::LuaFunction) {
     lua.push_function(f);
     lua.set_field(-2, name.as_ptr());
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn prepared_tostring(lua: gmod::lua::State) -> i32 {
+    match get_prepared(lua, 1) {
+        Ok(p) => {
+            let name = statement_name(&(*p).stmt).unwrap_or_else(|| "unknown".into());
+            lua.push_string(&format!("PreparedStatement({name})"));
+            1
+        }
+        Err(_) => {
+            lua.push_string("PreparedStatement(invalid)");
+            1
+        }
+    }
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn prepared_is_closed(lua: gmod::lua::State) -> i32 {
+    match get_prepared(lua, 1) {
+        Ok(p) => {
+            lua.push_boolean((*p).closed);
+            1
+        }
+        Err(e) => {
+            lua.push_nil();
+            e.push(lua);
+            2
+        }
+    }
+}
+
+fn statement_name(stmt: &tokio_postgres::Statement) -> Option<String> {
+    let debug = format!("{stmt:?}");
+    let marker = "name: \"";
+    let start = debug.find(marker)? + marker.len();
+    let rest = &debug[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn prepared_query(lua: gmod::lua::State) -> i32 {
+    let p = match get_prepared(lua, 1) { Ok(p) => p, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    if (*p).closed {
+        lua.push_nil();
+        lua_err("prepared statement is closed").push(lua);
+        return 2;
+    }
+    let id = (*p).conn_id;
+    let stmt = (*p).stmt.clone();
+    let params = match read_optional_params(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let client = state.client.client();
+        let refs = params_as_refs(&params);
+        let rows = client.query(&stmt, &refs).await.map_err(pg_err)?;
+        Ok(rows_to_value(rows, false))
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn prepared_exec(lua: gmod::lua::State) -> i32 {
+    let p = match get_prepared(lua, 1) { Ok(p) => p, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    if (*p).closed {
+        lua.push_nil();
+        lua_err("prepared statement is closed").push(lua);
+        return 2;
+    }
+    let id = (*p).conn_id;
+    let stmt = (*p).stmt.clone();
+    let params = match read_optional_params(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    push_task_async(lua, move |_ctx| async move {
+        let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let client = state.client.client();
+        let refs = params_as_refs(&params);
+        let affected = client.execute(&stmt, &refs).await.map_err(pg_err)?;
+        let mut m = BTreeMap::new();
+        m.insert("affected_rows".into(), Value::Integer(affected as i64));
+        Ok(Value::Map(m))
+    })
+}
+
+#[gmod::lua_function]
+unsafe extern "C-unwind" fn prepared_close(lua: gmod::lua::State) -> i32 {
+    let p = match get_prepared(lua, 1) { Ok(p) => p, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
+    let id = (*p).conn_id;
+    let sql = (*p).sql.clone();
+    let name = match statement_name(&(*p).stmt) { Some(name) => name, None => { lua.push_nil(); lua_err("could not identify prepared statement name").push(lua); return 2; } };
+    let already_closed = (*p).closed;
+    (*p).closed = true;
+    push_task_async(lua, move |_ctx| async move {
+        if already_closed {
+            return Ok(Value::Bool(true));
+        }
+        let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
+        let client = state.client.client();
+        let deallocate = format!("DEALLOCATE {}", quote_ident_sql(&name));
+        client.batch_execute(&deallocate).await.map_err(pg_err)?;
+        let should_remove_cache = match state.prepared.lock() {
+            Ok(prepared) => prepared.get(&sql).map(|stmt| statement_name(stmt).map(|n| n == name).unwrap_or(false)).unwrap_or(false),
+            Err(_) => return Err(internal_err("prepared lock poisoned")),
+        };
+        if should_remove_cache {
+            remove_prepared(&state.prepared, &sql)?;
+        }
+        Ok(Value::Bool(true))
+    })
 }
 
 unsafe fn register_conn_methods(lua: gmod::lua::State) {
@@ -520,16 +688,15 @@ unsafe extern "C-unwind" fn conn_rollback(lua: gmod::lua::State) -> i32 {
 unsafe extern "C-unwind" fn conn_prepare(lua: gmod::lua::State) -> i32 {
     let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
     let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
-    // Optional name is accepted for backwards compatibility; prepared statements are cached by SQL.
-    let _name = crate::util::opt_string(lua, 3);
     push_task_async(lua, move |_ctx| async move {
         let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
         let client = state.client.client();
         let stmt = prepared_statement(client, &state.prepared, &sql).await?;
-        let mut m = BTreeMap::new();
-        m.insert("params".into(), Value::Array(stmt.params().iter().map(|t| Value::String(t.name().to_string())).collect()));
-        m.insert("columns".into(), Value::Array(stmt.columns().iter().map(|c| Value::String(c.name().to_string())).collect()));
-        Ok(Value::Map(m))
+        Ok(Value::PreparedStatement(crate::value::PreparedStatementValue {
+            conn_id: id,
+            sql,
+            stmt,
+        }))
     })
 }
 
@@ -856,6 +1023,29 @@ mod tests {
         client.batch_execute("DEALLOCATE ALL").await.expect("deallocate");
         let error = client.query(&stmt, &[]).await.expect_err("invalid prepared statement");
         assert!(is_invalid_sql_statement_name(&error));
+    }
+
+    #[tokio::test]
+    async fn named_prepared_statement_query_exec_deallocate_when_database_url_is_set() {
+        let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else { return };
+        let (client, connection) = tokio_postgres::connect(&database_url, tokio_postgres::NoTls)
+            .await
+            .expect("connect to TEST_DATABASE_URL");
+        tokio::spawn(async move { let _ = connection.await; });
+
+        let cache = Mutex::new(BTreeMap::new());
+        let sql = "SELECT $1::int4 + $2::int4 AS s".to_string();
+        let stmt = prepared_statement(&client, &cache, &sql).await.expect("PREPARE");
+        let left = 2i32;
+        let right = 3i32;
+        let row = client.query_one(&stmt, &[&left, &right]).await.expect("EXECUTE query");
+        let sum: i32 = row.try_get("s").expect("sum");
+        assert_eq!(sum, 5);
+
+        let name = statement_name(&stmt).expect("statement name");
+        let deallocate_sql = format!("DEALLOCATE {}", quote_ident_sql(&name));
+        client.batch_execute(&deallocate_sql).await.expect("DEALLOCATE");
+        cache.lock().unwrap().remove(&sql);
     }
 
     #[tokio::test]

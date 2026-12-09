@@ -1,6 +1,13 @@
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
+pub struct PreparedStatementValue {
+    pub conn_id: u64,
+    pub sql: String,
+    pub stmt: tokio_postgres::Statement,
+}
+
+#[derive(Clone, Debug)]
 pub enum Value {
     Nil,
     Bool(bool),
@@ -11,6 +18,7 @@ pub enum Value {
     Array(Vec<Value>),
     Map(BTreeMap<String, Value>),
     Conn(u64),
+    PreparedStatement(PreparedStatementValue),
 }
 
 impl Value {
@@ -49,6 +57,9 @@ impl Value {
             }
             Value::Conn(id) => {
                 crate::conn::push_conn_userdata(lua, id);
+            }
+            Value::PreparedStatement(v) => {
+                crate::conn::push_prepared_userdata(lua, v);
             }
         }
     }
