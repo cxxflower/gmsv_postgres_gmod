@@ -13,8 +13,23 @@ Short checklist of what is **not implemented / verified yet**. Current async hel
   - rollback on sync and async errors
   - connection pooling
   - `prepare`, `query_prepared`, `exec_prepared`, `clear_prepared`
+  - currently blocked at `register_async_helpers`, so the real-GMod checks above are not reached
+
+### Real-GMod smoke blocker and plan
+
+**Reproduced blocker.** `register_async_helpers` fails with `attempt to call a table value`, printed from `lua.pcall(...)`. The error occurs before the loaded Lua chunk starts; a minimal chunk containing only `return` reproduces it. `lua_type(-1) == 6` immediately before pcall (function), `nargs` `0` / `1`, `nresults` `0`, `errfunc` `0`, `lua.load_buffer`, `lua.load_string`, `debug.traceback`, `nargs=1` with a pushed table, and `nargs=0`, have all been checked. `ErrorNoHaltWithStack`, `debug.traceback`, `print`, `require`, `setmetatable`, `unpack`, `pcall`, and `coroutine` globals are present; `print` and Lua `pcall(require, ...)` themselves work. Conflicting `gitrepo_commit` and `darkrpmodification` addons were removed in a temporary container, matching `sandbox` + `gm_construct` was used, and a separate temporary PostgreSQL 16 container was provided. `_G.postgres` can exist even when async registration failed; `postgres.async` remains `nil`.
+
+**Plan.**
+- [ ] Minimal real-GMod regression: `pcall(function() end)`, `pcall(print, "x")`, `pcall(loadstring("return"))`, `pcall(loadstring("local M=..."), {})`, `pcall(loadstring("local M=...; M.x=1"), {})`, plus `require("postgres")`, in a clean `gmod-server:x64-latest` container.
+- [ ] Identify whether `lua.pcall` fails inside `gmod13_open`, because it is called by `require`, because a stack value is wrong, or because this GMod Lua shared `lua_pcall` binding/path needs a different registration pattern.
+- [ ] Try registering `register_async_helpers` after `lua.set_global`, and as an `Initialize` hook callback, if pcall cannot run safely inside `gmod13_open`.
+- [ ] Compare working GMod binary-module `lua.load_buffer` + pcall registration examples; inspect `lua_stack_guard!`, `lua_remove`, `lua_insert`, and stack top before/after `lua.load_string` / `lua.load_buffer`.
+- [ ] Once async registration works, run full real-GMod `[PGSMOKE]`: `postgres.async`, `postgres.await`, query, exec, `prepare`, `PreparedStatement:query`, `PreparedStatement:exec`, `PreparedStatement:close`, `query_prepared`, `exec_prepared`, `clear_prepared`, `postgres.transaction`, nested transaction rollback, sync/async rollback, `postgres.NULL`, optional args, pool reuse, dirty reset, bad-connect capacity, cancellation, `_drain`, hooks, concurrent coroutines, `coroutine.yield across C-call boundary`, and `nil, err`.
+- [ ] Verify `setmetatable`-free nested-transaction tracking in GMod; current standalone Lua + Rust checks passed.
+- [ ] Re-run `RUSTC_BOOTSTRAP=1 cargo test --all-targets` + `TEST_DATABASE_URL=... cargo test --all-targets`, release build, real schema change / `SQLSTATE 26000`, and clean up temp containers/files.
+
+- [x] Run `cargo test --all-targets`, not only `cargo test --lib`.
 - [ ] Build/test with pinned Rust nightly, not stable + `RUSTC_BOOTSTRAP=1`.
-- [ ] Run `cargo test --all-targets`, not only `cargo test --lib`.
 - [ ] Build release artifacts for Linux/Windows x86/x64.
 - [ ] Test a real schema change and verify `SQLSTATE 26000` retry vs. other PostgreSQL errors.
 
