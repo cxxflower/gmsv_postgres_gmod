@@ -33,13 +33,15 @@ Short checklist of what is **not implemented / verified yet**. Current async hel
   - cache keys exact SQL per connection
 - [x] **Nested transactions.** Nested `postgres.transaction` calls use `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, with inner rollback independent from the outer transaction.
 - [ ] **Cancellation rework.**
-  - `task:cancel()` only cooperatively changes task status; it does not cancel in-flight work
-  - `task:cancel()` does not automatically call `conn:cancel_request()`
-  - no `JoinHandle::abort`
-  - no PostgreSQL `CancelToken` wiring for query cancellation
-  - no automatic transaction `ROLLBACK`
-  - no guarantee that side effects did not happen
-  - `conn:cancel_request()` exists separately
+  - [x] `task:cancel()` marks pending tasks cancelled and discards eventual results
+  - [x] in-flight conn queries registered by `task_id` receive PostgreSQL `CancelToken` cancel requests (`CancelToken` wiring)
+  - [x] `task:cancel()` automatically sends conn query cancel; this is distinct from only `conn:cancel_request()`
+  - [x] cancelled conn query errors attempt transaction `ROLLBACK` (best effort)
+  - [ ] no `JoinHandle::abort`
+  - [ ] no guarantee that side effects did not happen
+  - [ ] no guarantee that cancel reaches the server before a query completes
+  - [ ] no automatic rollback for side effects already committed / non-query tasks
+  - `conn:cancel_request()` also exists separately
 - [ ] **Shutdown rework.**
   - `shutdown()` only sets a flag
   - no Tokio runtime shutdown

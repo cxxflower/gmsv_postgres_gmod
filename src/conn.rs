@@ -37,6 +37,50 @@ pub struct ConnState {
 
 pub type ConnHandle = Arc<ConnState>;
 
+#[derive(Clone)]
+struct TaskCancelRegistration {
+    token: tokio_postgres::CancelToken,
+    connector: CancelConnector,
+}
+
+fn task_cancels() -> &'static Mutex<BTreeMap<u64, TaskCancelRegistration>> {
+    static TASK_CANCELS: OnceLock<Mutex<BTreeMap<u64, TaskCancelRegistration>>> = OnceLock::new();
+    TASK_CANCELS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn register_task_cancel(task_id: u64, conn_id: u64) {
+    let Some(state) = get(conn_id) else { return; };
+    let Some(token) = state.cancel_token.clone() else { return; };
+    let registration = TaskCancelRegistration {
+        token,
+        connector: state.cancel_connector.clone(),
+    };
+    if let Ok(mut cancels) = task_cancels().lock() {
+        cancels.insert(task_id, registration);
+    }
+}
+
+fn unregister_task_cancel(task_id: u64) {
+    if let Ok(mut cancels) = task_cancels().lock() {
+        cancels.remove(&task_id);
+    }
+}
+
+pub fn cancel_task_query(task_id: u64) {
+    let registration = match task_cancels().lock() {
+        Ok(cancels) => cancels.get(&task_id).cloned(),
+        Err(_) => None,
+    };
+    let Some(registration) = registration else { return; };
+
+    crate::runtime::spawn(async move {
+        match registration.connector {
+            CancelConnector::NoTls => { let _ = registration.token.cancel_query(tokio_postgres::NoTls).await; }
+            CancelConnector::Rustls(tls) => { let _ = registration.token.cancel_query(tls).await; }
+        }
+    });
+}
+
 struct ConnRegistry {
     next_id: AtomicU64,
     map: Mutex<BTreeMap<u64, ConnHandle>>,
@@ -315,7 +359,7 @@ unsafe extern "C-unwind" fn prepared_query(lua: gmod::lua::State) -> i32 {
     let id = (*p).conn_id;
     let stmt = (*p).stmt.clone();
     let params = match read_optional_params(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
-    push_task_async(lua, move |_ctx| async move {
+    push_conn_task_async(lua, id, move |_ctx| async move {
         let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
         let client = state.client.client();
         let refs = params_as_refs(&params);
@@ -335,7 +379,7 @@ unsafe extern "C-unwind" fn prepared_exec(lua: gmod::lua::State) -> i32 {
     let id = (*p).conn_id;
     let stmt = (*p).stmt.clone();
     let params = match read_optional_params(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
-    push_task_async(lua, move |_ctx| async move {
+    push_conn_task_async(lua, id, move |_ctx| async move {
         let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
         let client = state.client.client();
         let refs = params_as_refs(&params);
@@ -416,6 +460,36 @@ where
         .or_else(|| crate::util::opt_callback(lua, 4))
         .or_else(|| crate::util::opt_callback(lua, 5));
     let id = crate::runtime::submit(cb, job);
+    crate::task::push_task_userdata(lua, id);
+    1
+}
+
+unsafe fn push_conn_task_async<F, Fut>(lua: gmod::lua::State, conn_id: u64, job: F) -> i32
+where
+    F: FnOnce(crate::runtime::TaskContext) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = GResult<Value>> + Send + 'static,
+{
+    let cb = crate::util::opt_callback(lua, 2)
+        .or_else(|| crate::util::opt_callback(lua, 3))
+        .or_else(|| crate::util::opt_callback(lua, 4))
+        .or_else(|| crate::util::opt_callback(lua, 5));
+    let id = crate::runtime::submit(cb, move |ctx| async move {
+        if ctx.is_cancelled() {
+            return Err(crate::value::err_map("cancelled", Some("task"), "task cancelled"));
+        }
+
+        register_task_cancel(ctx.task_id, conn_id);
+        let result = job(ctx.clone()).await;
+
+        if result.is_err() && ctx.is_cancelled() {
+            if let Some(state) = get(conn_id) {
+                let _ = state.client.client().batch_execute("ROLLBACK").await;
+            }
+        }
+
+        unregister_task_cancel(ctx.task_id);
+        result
+    });
     crate::task::push_task_userdata(lua, id);
     1
 }
@@ -591,7 +665,7 @@ unsafe extern "C-unwind" fn conn_query(lua: gmod::lua::State) -> i32 {
     let opts = crate::util::opt_table_options(lua, 4);
     let as_arrays = opts.get("as_arrays").and_then(|v| v.as_bool()).unwrap_or(false);
     let with_columns = opts.get("columns").and_then(|v| v.as_bool()).unwrap_or(false);
-    push_task_async(lua, move |_ctx| async move {
+    push_conn_task_async(lua, id, move |_ctx| async move {
         let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
         let client = state.client.client();
         let refs = params_as_refs(&params);
@@ -612,7 +686,7 @@ unsafe extern "C-unwind" fn conn_exec(lua: gmod::lua::State) -> i32 {
     let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
     let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
     let params = match crate::util::read_params(lua, 3) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
-    push_task_async(lua, move |_ctx| async move {
+    push_conn_task_async(lua, id, move |_ctx| async move {
         let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
         let client = state.client.client();
         let refs = params_as_refs(&params);
@@ -628,7 +702,7 @@ unsafe extern "C-unwind" fn conn_query_one(lua: gmod::lua::State) -> i32 {
     let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
     let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
     let params = match crate::util::read_params(lua, 3) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
-    push_task_async(lua, move |_ctx| async move {
+    push_conn_task_async(lua, id, move |_ctx| async move {
         let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
         let client = state.client.client();
         let refs = params_as_refs(&params);
@@ -715,7 +789,7 @@ unsafe extern "C-unwind" fn conn_query_prepared(lua: gmod::lua::State) -> i32 {
     let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
     let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
     let params = match crate::util::read_params(lua, 3) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
-    push_task_async(lua, move |_ctx| async move {
+    push_conn_task_async(lua, id, move |_ctx| async move {
         let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
         let client = state.client.client();
         let stmt = prepared_statement(client, &state.prepared, &sql).await?;
@@ -739,7 +813,7 @@ unsafe extern "C-unwind" fn conn_exec_prepared(lua: gmod::lua::State) -> i32 {
     let id = match get_conn_id(lua, 1) { Ok(id) => id, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
     let sql = match crate::util::check_string(lua, 2) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
     let params = match crate::util::read_params(lua, 3) { Ok(v) => v, Err(e) => { lua.push_nil(); e.push(lua); return 2; } };
-    push_task_async(lua, move |_ctx| async move {
+    push_conn_task_async(lua, id, move |_ctx| async move {
         let state = get(id).ok_or_else(|| lua_err("connection handle is invalid or closed"))?;
         let client = state.client.client();
         let stmt = prepared_statement(client, &state.prepared, &sql).await?;
@@ -1023,6 +1097,34 @@ mod tests {
         client.batch_execute("DEALLOCATE ALL").await.expect("deallocate");
         let error = client.query(&stmt, &[]).await.expect_err("invalid prepared statement");
         assert!(is_invalid_sql_statement_name(&error));
+    }
+
+    #[tokio::test]
+    async fn cancel_task_query_cancels_in_flight_query_when_database_url_is_set() {
+        let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else { return };
+        let (client, connection) = tokio_postgres::connect(&database_url, tokio_postgres::NoTls)
+            .await
+            .expect("connect to TEST_DATABASE_URL");
+        tokio::spawn(async move { let _ = connection.await; });
+
+        let conn_id = insert(client);
+        let state = get(conn_id).expect("conn");
+        let task_id = 424242u64;
+        register_task_cancel(task_id, conn_id);
+
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            cancel_task_query(task_id);
+        });
+
+        let started = std::time::Instant::now();
+        let result = state.client.client().query("SELECT pg_sleep(5)", &[]).await;
+        let _ = canceller.await;
+        assert!(result.is_err(), "pg_sleep query should be cancelled");
+        assert!(started.elapsed() < std::time::Duration::from_secs(4), "query was not cancelled promptly");
+        let _ = state.client.client().batch_execute("ROLLBACK").await;
+        unregister_task_cancel(task_id);
+        remove(conn_id);
     }
 
     #[tokio::test]

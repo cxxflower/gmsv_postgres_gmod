@@ -145,6 +145,7 @@ pub fn cancel(id: u64) -> bool {
         if matches!(s.status, TaskStatus::Pending) {
             s.cancel.store(true, Ordering::Relaxed);
             s.status = TaskStatus::Cancelled;
+            crate::conn::cancel_task_query(id);
             return true;
         }
     }

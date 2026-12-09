@@ -230,7 +230,7 @@ db:query("SELECT * FROM users WHERE steamid64 = '" .. ply:SteamID64() .. "'")
 | Транзакции | `begin/commit/rollback/savepoint/release_savepoint/rollback_to`; `postgres.transaction` helper с автоматическим rollback; nested transactions через `SAVEPOINT` helper | — |
 | LISTEN/NOTIFY | `listen/unlisten/notify`, `poll_notifications()` (очередь, заполняется из connection loop) | Высокоуровневый callback/stream API поверх очереди |
 | Pool | `create_pool`, `pool:acquire/status/close` (собственный пул, reuse соединений) | Автопрогрев/healthcheck hooks |
-| Утилиты | `version`, `quote_ident/quote_literal`, `json_encode/json_decode`, `ping`, `close/is_closed/id`, `copy_in/copy_out` | server-side cancel token object |
+| Утилиты | `version`, `quote_ident/quote_literal`, `json_encode/json_decode`, `ping`, `close/is_closed/id`, `copy_in/copy_out`, `cancel_request`, `backend_pid` | отдельный server-side cancel token object |
 
 ## Lua API: глобальный модуль
 
@@ -387,7 +387,7 @@ end
 
 ### `task:cancel()`
 
-Запрашивает отмену задачи. Отмена кооперативная: задача помечается отменённой, но уже выполняющийся запрос может завершиться на стороне БД.
+Запрашивает отмену задачи. Для in-flight conn query (`query`, `exec`, `query_one`, `query_prepared`, `exec_prepared`, `PreparedStatement:query`, `PreparedStatement:exec`) отправляется PostgreSQL `CancelToken` cancel request; при отменённой ошибке conn query делается попытка `ROLLBACK`. Callback получает `"cancelled"`, а уже произошедшие side effects автоматически не отменяются и не гарантируются; это best-effort cancellation, не abort async runtime job.
 
 **Returns:** `boolean`
 
