@@ -77,7 +77,12 @@ unsafe fn register_async_helpers(lua: gmod::lua::State) {
     lua.push_value(-1);
     lua.load_buffer(include_str!("async.lua").as_bytes(), gmod::lua_string!("gmsv_postgres.async"))
         .expect("load built-in async helpers");
-    let _ = lua.pcall_ignore(1, 0);
+
+    if lua.pcall(1, 0, 0) != 0 {
+        let message = lua.get_string(-1).map(|s| s.into_owned()).unwrap_or_else(|| "unknown Lua error".to_string());
+        lua.pop();
+        eprintln!("[gmsv_postgres] failed to register async helpers: {message}");
+    }
 }
 
 unsafe fn register_think_hook(lua: gmod::lua::State) {

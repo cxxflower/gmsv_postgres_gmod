@@ -87,6 +87,23 @@ where
     let rt = inner();
     let id = rt.next_id.fetch_add(1, Ordering::Relaxed);
     let cancel = Arc::new(AtomicBool::new(false));
+
+    if rt.shutdown.load(Ordering::Relaxed) {
+        cancel.store(true, Ordering::Relaxed);
+        rt.states.lock().unwrap().insert(
+            id,
+            TaskState {
+                status: TaskStatus::Cancelled,
+                callback,
+                progress: Vec::new(),
+                cancel,
+            },
+        );
+        let error = crate::value::err_map("cancelled", Some("task"), "runtime is shut down");
+        rt.completions.lock().unwrap().push((id, Err(error)));
+        return id;
+    }
+
     rt.states.lock().unwrap().insert(
         id,
         TaskState {
@@ -205,7 +222,7 @@ where
 }
 
 pub fn shutdown() {
-    let Some(rt) = RUNTIME.get() else { return; };
+    let rt = inner();
     rt.shutdown.store(true, Ordering::Relaxed);
 
     let mut pending_ids = Vec::new();

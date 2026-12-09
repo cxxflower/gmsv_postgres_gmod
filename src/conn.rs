@@ -363,9 +363,12 @@ unsafe extern "C-unwind" fn prepared_info(lua: gmod::lua::State) -> i32 {
     let params = stmt.params().iter().map(|t| Value::String(t.name().to_string())).collect::<Vec<_>>();
     let columns = stmt.columns().iter().map(|c| Value::String(c.name().to_string())).collect::<Vec<_>>();
 
-    let param_details = stmt.params().iter().map(|t| {
+    let param_details = stmt.params().iter().enumerate().map(|(index, t)| {
         let mut m = BTreeMap::new();
-        m.insert("name".into(), Value::String(t.name().to_string()));
+        // PostgreSQL exposes ordered `$1..$n` placeholders, not user-defined
+        // parameter names. `name` is a convenience alias; `type` is the type name.
+        m.insert("name".into(), Value::String(format!("${}", index + 1)));
+        m.insert("position".into(), Value::Integer(index as i64 + 1));
         m.insert("type".into(), Value::String(t.name().to_string()));
         m.insert("type_oid".into(), Value::Integer(t.oid() as i64));
         m.insert("type_schema".into(), Value::String(t.schema().to_string()));
