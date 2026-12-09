@@ -192,6 +192,7 @@ pub(crate) async fn acquire_conn(pool_id: u64) -> Result<u64, Value> {
         }
         match crate::conn::prepare_for_reuse(&state).await {
             Ok(()) => {
+                *state.pool_id.lock().unwrap() = Some(pool_id);
                 std::mem::forget(permit); // balanced by release_idle/release_permit_only
                 let cid = crate::conn::insert_handle(state);
                 return Ok(cid);
